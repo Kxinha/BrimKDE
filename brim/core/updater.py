@@ -1,35 +1,26 @@
-"""Self update.
-
-Brim can be installed three ways and updates itself correctly in each:
-
-  rpm       replace the package with the release RPM through pkexec
-  appimage  swap the running AppImage file in place
-  git       fast forward the checkout
-
-Releases are read from GitHub first and GitLab second, so publishing to
-either host is enough to reach everyone.
-"""
+"""Update Brim from the project release matching its installation method."""
 
 from __future__ import annotations
 
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
-import sys
+import tempfile
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from .launcher import AUTOSTART, USER_BIN, USER_DESKTOP, desktop_exec_path
+from .platform import native_backend
 from ..version import (
     GITHUB_API,
     GITHUB_REPO,
-    GITLAB_API,
-    GITLAB_REPO,
     __version__,
     is_newer,
 )
@@ -39,6 +30,8 @@ UA = {"User-Agent": f"Brim/{__version__}"}
 TIMEOUT = 20
 
 KIND_RPM = "rpm"
+KIND_DEB = "deb"
+KIND_PACMAN = "pacman"
 KIND_APPIMAGE = "appimage"
 KIND_GIT = "git"
 KIND_UNKNOWN = "unknown"
@@ -50,6 +43,10 @@ class Release:
     notes: str
     host: str
     url: str
+    deb_url: str = ""
+    deb_name: str = ""
+    pacman_url: str = ""
+    pacman_name: str = ""
     rpm_url: str = ""
     rpm_name: str = ""
     appimage_url: str = ""
@@ -83,23 +80,30 @@ def install_kind() -> str:
         return KIND_APPIMAGE
     if (ROOT / ".git").exists():
         return KIND_GIT
-    try:
-        proc = subprocess.run(
-            ["rpm", "-qf", str(Path(__file__).resolve())],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if proc.returncode == 0 and "brim" in proc.stdout.lower():
-            return KIND_RPM
-    except Exception:
-        pass
+    path = str(Path(__file__).resolve())
+    manager = native_backend()
+    queries = {
+        "dnf": (KIND_RPM, ["rpm", "-qf", "--queryformat", "%{NAME}", path]),
+        "apt": (KIND_DEB, ["dpkg-query", "--search", path]),
+        "pacman": (KIND_PACMAN, ["pacman", "-Qqo", path]),
+    }
+    if manager in queries:
+        kind, cmd = queries[manager]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return KIND_UNKNOWN
+        owner = proc.stdout.strip().split(":", 1)[0]
+        if proc.returncode == 0 and owner == "brim":
+            return kind
     return KIND_UNKNOWN
 
 
 def install_kind_label() -> str:
     return {
         KIND_RPM: "installed as an RPM package",
+        KIND_DEB: "installed as a DEB package",
+        KIND_PACMAN: "installed as a pacman package",
         KIND_APPIMAGE: "running from an AppImage",
         KIND_GIT: "running from a git checkout",
         KIND_UNKNOWN: "running from a plain directory",
@@ -116,10 +120,15 @@ def current_describe() -> str:
 
 def _pick_assets(names_urls: list[tuple[str, str]], release: Release) -> None:
     for name, url in names_urls:
-        low = name.lower()
-        if low.endswith(".rpm") and not release.rpm_url:
+        if not re.fullmatch(r"[A-Za-z0-9._+-]+", name):
+            continue
+        if name.startswith("brim-") and name.endswith(".noarch.rpm"):
             release.rpm_url, release.rpm_name = url, name
-        elif low.endswith(".appimage") and not release.appimage_url:
+        elif name.startswith("brim_") and name.endswith("_all.deb"):
+            release.deb_url, release.deb_name = url, name
+        elif name.startswith("brim-") and name.endswith("-any.pkg.tar.zst"):
+            release.pacman_url, release.pacman_name = url, name
+        elif name.startswith("Brim-") and name.endswith(f"-{platform.machine()}.AppImage"):
             release.appimage_url, release.appimage_name = url, name
 
 
@@ -140,42 +149,16 @@ def fetch_github() -> Release | None:
     return release
 
 
-def fetch_gitlab() -> Release | None:
-    slug = urllib.parse.quote(GITLAB_REPO, safe="")
-    data = _get_json(f"{GITLAB_API}/projects/{slug}/releases")
-    if not isinstance(data, list) or not data:
-        return None
-    entry = data[0]
-    release = Release(
-        version=entry.get("tag_name", ""),
-        notes=(entry.get("description") or "").strip(),
-        host="GitLab",
-        url=entry.get("_links", {}).get("self", ""),
-    )
-    links = entry.get("assets", {}).get("links", []) or []
-    _pick_assets([(l.get("name", ""), l.get("url", "")) for l in links], release)
-    if not release.rpm_url:
-        sources = entry.get("assets", {}).get("sources", []) or []
-        _pick_assets([(s.get("format", ""), s.get("url", "")) for s in sources], release)
-    return release
-
-
 def latest_release() -> tuple[Release | None, str]:
-    """Try GitHub, then GitLab. Returns the release and any error text."""
-    problems = []
-    for name, fetch in (("GitHub", fetch_github), ("GitLab", fetch_gitlab)):
-        try:
-            release = fetch()
-            if release and release.version:
-                return release, ""
-            problems.append(f"{name}: no releases published yet")
-        except urllib.error.HTTPError as exc:
-            problems.append(f"{name}: HTTP {exc.code}")
-        except Exception as exc:
-            problems.append(f"{name}: {str(exc)[:60]}")
-    return None, "; ".join(problems)
-
-
+    try:
+        release = fetch_github()
+        if release and release.version:
+            return release, ""
+        return None, "No releases published on GitHub yet"
+    except urllib.error.HTTPError as exc:
+        return None, f"GitHub: HTTP {exc.code}"
+    except Exception as exc:
+        return None, f"GitHub: {str(exc)[:80]}"
 
 
 class UpdateCheck(QThread):
@@ -201,7 +184,7 @@ class UpdateCheck(QThread):
 
         release, error = latest_release()
         if release is None:
-            self.result.emit(False, None, error or "Could not reach either host")
+            self.result.emit(False, None, error or "Could not reach GitHub")
             return
         if is_newer(release.version):
             self.result.emit(True, release, "")
@@ -246,13 +229,13 @@ class UpdateApply(QThread):
                 self._apply_git()
             elif kind == KIND_APPIMAGE:
                 self._apply_appimage()
-            elif kind == KIND_RPM:
-                self._apply_rpm()
+            elif kind in (KIND_RPM, KIND_DEB, KIND_PACMAN):
+                self._apply_package(kind)
             else:
                 self.finished_ok.emit(
                     False,
                     "Brim is running from a plain directory. Reinstall it with the "
-                    "RPM, the AppImage or a git clone to get automatic updates.",
+                    "native package, the AppImage or a git clone to get automatic updates.",
                 )
         except Exception as exc:
             self.line.emit(f"error: {exc}")
@@ -306,74 +289,92 @@ class UpdateApply(QThread):
         # repoint everything that referred to the old one.
         new_name = self.release.appimage_name or current.name
         target = current.parent / new_name
-        staged = target.with_suffix(target.suffix + ".part")
-
-        self._download(self.release.appimage_url, staged)
-        os.chmod(staged, 0o755)
-
-        if target.exists():
-            target.unlink()
-        staged.replace(target)
+        with tempfile.TemporaryDirectory(prefix=".brim-", dir=target.parent) as temp:
+            staged = Path(temp) / new_name
+            self._download(self.release.appimage_url, staged)
+            os.chmod(staged, 0o755)
+            staged.replace(target)
+            self._repoint(current, target)
 
         if current != target and current.exists():
             current.unlink()
             self.line.emit(f"Removed {current.name}")
 
-        self._repoint(current, target)
         self.line.emit(f"Installed {target}")
         self.finished_ok.emit(
             True, f"Updated to {self.release.version}. Restart Brim to run it."
         )
 
     def _repoint(self, old: Path, new: Path) -> None:
-        """Follow the launcher and the desktop entry over to the new file."""
+        """Update links before retiring the old image; failures leave it runnable."""
         if old == new:
             return
-
-        link = Path.home() / ".local/bin/brim"
-        try:
-            if link.is_symlink() and Path(os.readlink(link)) == old:
-                link.unlink()
+        if USER_BIN.is_symlink() and USER_BIN.resolve() == old.resolve():
+            with tempfile.TemporaryDirectory(dir=USER_BIN.parent) as temp:
+                link = Path(temp) / "brim"
                 link.symlink_to(new)
-                self.line.emit(f"Relinked {link}")
-        except OSError as exc:
-            self.line.emit(f"Could not update {link}: {exc}")
-
-        entry = Path.home() / ".local/share/applications/brim.desktop"
-        try:
+                link.replace(USER_BIN)
+        for entry in (USER_DESKTOP, AUTOSTART):
             if entry.exists():
-                text = entry.read_text()
-                if str(old) in text:
-                    entry.write_text(text.replace(str(old), str(new)))
-                    self.line.emit(f"Updated {entry}")
-        except OSError as exc:
-            self.line.emit(f"Could not update {entry}: {exc}")
+                content = entry.read_text()
+                old_token = '"' + desktop_exec_path(str(old)) + '"'
+                new_token = '"' + desktop_exec_path(str(new)) + '"'
+                updated = content.replace(f"Exec={old_token}", f"Exec={new_token}")
+                # Older entries had an unquoted executable path.
+                if updated == content:
+                    updated = content.replace(f"Exec={old}", f"Exec={new_token}")
+                if updated != content:
+                    with tempfile.TemporaryDirectory(dir=entry.parent) as temp:
+                        replacement = Path(temp) / "brim.desktop"
+                        replacement.write_text(updated)
+                        replacement.chmod(entry.stat().st_mode & 0o777)
+                        replacement.replace(entry)
 
-    def _apply_rpm(self) -> None:
-        if not self.release or not self.release.rpm_url:
-            self.finished_ok.emit(False, "That release has no RPM attached.")
+    def _apply_package(self, kind: str) -> None:
+        url = getattr(self.release, f"{kind}_url", "")
+        if not url:
+            self.finished_ok.emit(False, f"That release has no {kind} package attached.")
             return
-        cache = Path.home() / ".cache/brim"
-        cache.mkdir(parents=True, exist_ok=True)
-        rpm_file = cache / (self.release.rpm_name or "brim-update.rpm")
-        self._download(self.release.rpm_url, rpm_file)
+        commands = {
+            KIND_RPM: ["dnf5", "install", "-y"],
+            KIND_DEB: [
+                "apt-get", "install", "-y",
+                "-o", "Dpkg::Options::=--force-confdef",
+                "-o", "Dpkg::Options::=--force-confold",
+            ],
+            KIND_PACMAN: ["pacman", "-U", "--noconfirm"],
+        }
+        with tempfile.TemporaryDirectory(prefix="brim-update-") as temp:
+            # Make the staging dir traversable so APT's _apt sandbox user can read the .deb.
+            os.chmod(temp, 0o755)
+            package = Path(temp) / getattr(self.release, f"{kind}_name")
+            self._download(url, package)
+            os.chmod(package, 0o644)
+            self._install_package(commands[kind], package)
 
-        cmd = ["pkexec", "dnf", "install", "-y", str(rpm_file)]
+    def _install_package(self, command: list[str], package: Path) -> None:
+        cmd = [*command, str(package)]
+        if os.geteuid() != 0:
+            if not shutil.which("pkexec"):
+                self.line.emit("pkexec not found, cannot escalate")
+                self.finished_ok.emit(False, "pkexec not found")
+                return
+            cmd = ["pkexec", *cmd]
         self.line.emit(f"$ {' '.join(cmd)}")
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
-            env=dict(os.environ, LC_ALL="C.UTF-8"),
+            env=dict(os.environ, LC_ALL="C.UTF-8", DEBIAN_FRONTEND="noninteractive"),
         )
         assert proc.stdout is not None
         for raw in proc.stdout:
             if raw.strip():
                 self.line.emit(raw.rstrip())
         code = proc.wait()
-        rpm_file.unlink(missing_ok=True)
         if code == 0:
             self.finished_ok.emit(
                 True, f"Updated to {self.release.version}. Restart Brim."
@@ -381,4 +382,4 @@ class UpdateApply(QThread):
         elif code == 126:
             self.finished_ok.emit(False, "Authorization dismissed")
         else:
-            self.finished_ok.emit(False, f"dnf exited with status {code}")
+            self.finished_ok.emit(False, f"{command[0]} exited with status {code}")

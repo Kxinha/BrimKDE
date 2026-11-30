@@ -1,10 +1,21 @@
 # Brim
 
-One package manager for every source Fedora can pull from.
+Brim is a Linux package manager for GNOME and KDE Plasma. It reads
+`/etc/os-release` and uses the installed distribution's native package manager.
+Browse, install, remove and update packages from the same Qt interface.
 
-Brim searches DNF, Flatpak, COPR and AppImage in a single box, shows you what
-is installed and exactly what will change, and applies it. Built with PySide6
-and libdnf5, themed by Breeze, and it keeps itself up to date.
+| System | Native + Community backends | Brim package |
+| --- | --- | --- |
+| Fedora 44 with DNF5 | DNF5 + **COPR** + RPM Fusion | `.rpm` |
+| Ubuntu 26.04 / Pop!_OS / Mint | APT + **Launchpad PPA** | `.deb` |
+| Debian 13 (Trixie) | APT + **Debian Extrepo** | `.deb` |
+| Arch Linux / EndeavourOS / CachyOS / Manjaro | Pacman + **AUR** (`paru`/`yay`/built-in `makepkg`) | `.pkg.tar.zst` |
+| Any supported family on x86-64 | Same native + community backends | `.AppImage` |
+
+Flatpak and AppImageHub are additional sources. Brim uses the desktop's Qt
+style, adapts icons automatically for both **KDE Plasma (Breeze)** and
+**GNOME (Adwaita)**, reacts to live light/dark theme switches, and works
+without a tray extension on GNOME.
 
 ![Brim browsing packages](docs/screenshots/browse-dark.png)
 
@@ -17,8 +28,8 @@ and libdnf5, themed by Breeze, and it keeps itself up to date.
 
 ### See what a transaction will actually do
 
-No guessing about dependencies. Brim resolves the transaction first and lists
-every package coming along, with its size and why it is there.
+On DNF5, Brim resolves the transaction first and lists the packages involved,
+their sizes and why they are included.
 
 ![Transaction preview](docs/screenshots/preview-dark.png)
 
@@ -50,170 +61,76 @@ every package coming along, with its size and why it is there.
 
 </details>
 
-## Why
-
-Fedora spreads its software across four worlds that do not talk to each other.
-Discover hides the low level detail. dnfdragora only knows RPM. Nothing reaches
-into COPR before you have already enabled a project, and nothing at all handles
-AppImages. Brim covers all four in one window.
-
-| Source | What Brim does |
-| --- | --- |
-| DNF | Reads every enabled repo through libdnf5, no PackageKit in the way |
-| Flatpak | All remotes, user and system, with real descriptions and sizes |
-| COPR | Searches every public project, not just the ones already enabled |
-| AppImage | Searches the AppImageHub catalog, downloads and wires up a launcher |
-| Hand installed RPMs | Checks upstream releases for packages no repository watches |
-
-## Speed
-
-libdnf5 is read directly instead of through a daemon.
-
-```
-76000 packages indexed in 0.65s
-```
-
 ## Install
 
-One line. It picks the right method for your machine.
+Use the artifact for your distribution from the [release page](https://github.com/Kxinha/Brim-KDE-Fedora-Package/releases)
+or build it locally into `dist/`. Run these examples from the directory
+containing the downloaded artifact.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Brim-KDE-Fedora-Package/main/get-brim.sh | bash
-```
+| Format | Install |
+| --- | --- |
+| RPM | `pkexec dnf5 install ./brim-VERSION-RELEASE.noarch.rpm` |
+| DEB | `pkexec apt-get install ./brim_VERSION-1_all.deb` |
+| Pacman | `pkexec pacman -U ./brim-VERSION-1-any.pkg.tar.zst` |
+| AppImage | `chmod +x Brim-VERSION-x86_64.AppImage` and run it |
 
-Piping a script into a shell deserves a second thought, so read it first if
-you prefer:
+The release installer selects the native package automatically. After
+downloading `get-brim.sh` from this repository, run `bash get-brim.sh`,
+add `--method appimage` to choose the AppImage, or use `--uninstall` to remove
+Brim. For a local checkout, use `./install.sh` and `./uninstall.sh`.
 
-```sh
-curl -fsSLO https://raw.githubusercontent.com/gabrielmf1998/Brim-KDE-Fedora-Package/main/get-brim.sh
-less get-brim.sh && bash get-brim.sh
-```
+The AppImage uses the system Python, PySide6 and native package-manager
+bindings. You can start it without elevation once those dependencies are
+present. Native package transactions request polkit authentication.
 
-### Or pick a method yourself
+| System | AppImage or source requirements |
+| --- | --- |
+| Fedora | `python3`, `python3-pyside6`, `qt6-qtsvg`, `python3-libdnf5` (5.4 or later), `dnf5` |
+| Debian / Ubuntu | `python3`, `python3-pyside6.qtwidgets`, `qt6-svg-plugins`, `python3-apt`, `apt` |
+| Arch | `python`, `pyside6`, `qt6-svg`, `pacman` |
 
-**RPM**, the normal way. Integrates with dnf and updates like any package.
+Install `flatpak` to use its source. The supported native families are
+identified from `ID` and `ID_LIKE`. Operation on derivatives depends on the
+availability and compatibility of the corresponding native manager and Qt
+packages. OSTree systems use deployment tools such as rpm-ostree and have
+no writable native backend in Brim.
 
-```sh
-sudo dnf install https://github.com/gabrielmf1998/Brim-KDE-Fedora-Package/releases/latest/download/brim-1.0.0-1.fc46.noarch.rpm
-```
+## Package operations
 
-**AppImage**, one file, no root, nothing installed system wide.
+- **Zero-mystery transparency**: Brim displays the detected distro/desktop,
+  source trust badges (Official vs Community vs Sandboxed), dependency previews,
+  the **exact CLI command** before running any transaction, an **Installed Files**
+  inspector (`Files` button / right-click menu), and a universal **Install file…**
+  tool for downloaded `.rpm`, `.deb`, `.pkg.tar.zst`, and `.AppImage` files.
+- **Fedora (DNF5 + COPR)**: resolves dependencies before transactions, searches
+  all public COPR projects, offers RPM Fusion and `autoremove`, and checks
+  hand-installed RPMs against upstream releases.
+- **Ubuntu (APT + Launchpad PPA)** and **Debian (APT + Extrepo)**: read local
+  APT indexes, list deb822/`.list` repositories, resolve dependency previews,
+  and search community PPAs (Ubuntu) or Debian's 300+ curated Extrepo external
+  repositories (Debian). Includes index refresh and `autoremove`.
+- **Arch (Pacman + AUR)**: reads configured sync databases and `/etc/pacman.conf`
+  repositories, searches the **AUR** live with votes, maintainer, out-of-date
+  status and direct PKGBUILD links, and builds with `paru`, `yay`, or built-in
+  `git` + `makepkg` (escalating via `pkexec`). Removals preview affected packages,
+  orphan cleanup lists exact orphans first, and installs/upgrades run `pacman -Syu`
+  after confirmation to prevent partial upgrades. [Arch Linux system maintenance](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported)
+- **Flatpak and AppImage**: keep their own install and update paths. AppImages
+  can be downloaded from AppImageHub or integrated from local files into
+  `~/Applications` with a desktop launcher.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Brim-KDE-Fedora-Package/main/get-brim.sh | bash -s -- --method appimage
-```
+Brim's own update checker uses the matching release artifact for the format
+it was installed with. Checkouts follow their configured Git upstream.
 
-The AppImage is deliberately thin. Brim drives your package manager, so it has
-to use your system's own `python3-libdnf5`; bundling a copy would be the wrong
-version the moment dnf5 moves. It needs `python3-pyside6` and `python3-libdnf5`
-present, and the installer puts them there for you.
-
-**From source**, for hacking on it.
-
-```sh
-git clone https://github.com/gabrielmf1998/Brim-KDE-Fedora-Package
-cd brim && ./install.sh && brim
-```
-
-### Uninstall
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Brim-KDE-Fedora-Package/main/get-brim.sh | bash -s -- --uninstall
-```
-
-## Fedora only, on purpose
-
-Brim links against `libdnf5` and speaks DNF5. It works on Fedora, Nobara,
-Ultramarine, RHEL 10 and other DNF5 based systems. It will not work on Debian,
-Ubuntu, Arch, openSUSE or anything that is not RPM and DNF based, and the
-installer refuses rather than half working.
-
-## What it does
-
-**Browse.** One search box across every source. Filter by source with the chips
-at the top, filter by state with All, Installed, Not installed and Updates.
-Local results appear as you type and network catalogs fill in behind them.
-
-**See the change.** An upgradable package shows `8.0.3 > 8.0.4` right in the
-list, so you always know what a transaction will actually do.
-
-**Sources.** Enable or disable any dnf repo, add a COPR, add a Flatpak remote,
-or install RPM Fusion in one click. Disabled repos are hidden until you ask.
-
-**Dependencies, up front.** Yes, it pulls them. More to the point it shows you
-which ones before anything runs: the full resolved list, each package's size,
-and whether it is a hard requirement or an optional extra. If the transaction
-cannot be resolved, you see why instead of a failure halfway through.
-
-**Real package detail.** When it was built, when you installed it, who packaged
-it, the source RPM, what it needs, what it suggests, and its recent changelog.
-
-**Packages you installed by hand.** An RPM you installed from a downloaded file
-has no repository behind it, so dnf will never offer it an update; it just sits
-there getting older. Brim reads the project page recorded in the package,
-checks upstream for a newer build, and resolves it locally before installing,
-so an update that would break something is refused rather than run. Kernel
-modules and anything held back by `excludepkgs` are never touched.
-
-**Transactions.** Everything touching RPM goes through `pkexec`, so you get the
-normal polkit prompt and the real dnf output streamed live. Your `dnf.conf`
-stays in charge: `excludepkgs` and every other rule still applies.
-
-**Tray.** Sits in the system tray with a badge for pending updates, checks on an
-interval you pick, and can start with your session.
-
-**Self update.** Brim knows how it was installed and updates the same way:
-it replaces the RPM through pkexec, swaps the AppImage file in place, or fast
-forwards a git checkout. Releases are read from GitHub first and GitLab
-second, so publishing to either host reaches everyone.
-
-You choose when it looks: manual only, on startup, or on a schedule you set.
-Brim never applies an update on its own.
-
-## Building the packages
+## Build
 
 ```sh
 ./packaging/build-rpm.sh
+./packaging/build-deb.sh
+./packaging/build-pacman.sh
 APPIMAGETOOL=/path/to/appimagetool ./packaging/build-appimage.sh
 ```
 
-Both land in `dist/`.
-
-## Requirements
-
-Already present on a normal Fedora KDE install:
-
-- `python3-pyside6`
-- `python3-libdnf5`
-- `flatpak` (optional, the chip greys out without it)
-
-## Where it lives
-
-| Host | Repository |
-| --- | --- |
-| GitHub | https://github.com/gabrielmf1998/Brim-KDE-Fedora-Package |
-| GitLab | https://gitlab.com/gabriel17166/brim |
-
-Both carry the same releases. Brim checks GitHub first and falls back to
-GitLab, so either one being down does not stop an update.
-
-## Layout
-
-```
-brim/
-  backends/   one module per source, all speaking the same Package model
-  core/       catalog aggregation, transactions, config, self update
-  ui/         Qt widgets, Breeze aware theming
-```
-
-Adding a source means writing one `Backend` subclass in `backends/`. Nothing
-else changes.
-
-## Notes
-
-- AppImage entries in the upstream catalog do not all carry a download link.
-  Brim marks those as having no automatic source rather than guessing.
-- Automatic update mode only runs unattended for Flatpak and AppImage, since
-  anything RPM needs a polkit prompt by design.
-- Packages installed with several versions at once, kernels and akmod built
-  modules, show the newest in the list and report the full set in the details.
+Run the RPM builder with RPM build tools and the Pacman builder as an
+unprivileged user with Arch's `makepkg`. The DEB build uses `dpkg-deb`.
+The generated packages are written to `dist/`.

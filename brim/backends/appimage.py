@@ -9,21 +9,24 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import time
 import urllib.request
 from pathlib import Path
 
+from ..core.launcher import desktop_exec_path
 from .base import Backend, Package, Source, State
 
 FEED = "https://appimage.github.io/feed.json"
-UA = {"User-Agent": "Brim/1.0 (Fedora package manager)"}
+UA = {"User-Agent": "Brim (Linux package manager)"}
 TIMEOUT = 20
 CACHE_TTL = 86400
 
 APPS_DIR = Path.home() / "Applications"
-DESKTOP_DIR = Path.home() / ".local/share/applications"
-STATE_DIR = Path.home() / ".local/share/brim"
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+DESKTOP_DIR = DATA_HOME / "applications"
+STATE_DIR = DATA_HOME / "brim"
 MANIFEST = STATE_DIR / "appimages.json"
 CACHE = STATE_DIR / "appimage-feed.json"
 
@@ -166,6 +169,7 @@ class AppImageBackend(Backend):
                 enabled=True,
                 description=f"{len(self._load_catalog())} apps, community maintained",
                 url=FEED,
+                toggleable=False,
             )
         ]
 
@@ -189,7 +193,13 @@ class AppImageBackend(Backend):
         if isinstance(releases, dict):
             releases = [releases]
 
-        arch_pref = ("x86_64", "amd64")
+        machine = platform.machine().lower()
+        if machine in ("aarch64", "arm64"):
+            arch_pref = ("aarch64", "arm64")
+            arch_skip = ("x86_64", "amd64", "i386", "i686", "armv7")
+        else:
+            arch_pref = ("x86_64", "amd64")
+            arch_skip = ("arm", "aarch64", "i386", "i686")
         for rel in releases:
             if rel.get("draft"):
                 continue
@@ -197,9 +207,7 @@ class AppImageBackend(Backend):
                 a
                 for a in rel.get("assets", [])
                 if a.get("name", "").lower().endswith(".appimage")
-                and "arm" not in a.get("name", "").lower()
-                and "aarch64" not in a.get("name", "").lower()
-                and "i386" not in a.get("name", "").lower()
+                and not any(bad in a.get("name", "").lower() for bad in arch_skip)
             ]
             if not assets:
                 continue
@@ -213,7 +221,7 @@ class AppImageBackend(Backend):
             return best["browser_download_url"], best["name"]
 
         raise RuntimeError(
-            f"No x86_64 AppImage found in the last {len(releases)} releases of {gh}"
+            f"No {machine} AppImage found in the last {len(releases)} releases of {gh}"
         )
 
     def record_install(self, pkg: Package, path: Path, version: str) -> None:
@@ -237,19 +245,28 @@ class AppImageBackend(Backend):
     def desktop_entry(self, pkg: Package, path: Path) -> Path:
         DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
         dest = DESKTOP_DIR / f"brim-{pkg.key}.desktop"
+        exec_target = desktop_exec_path(str(path))
         dest.write_text(
             "[Desktop Entry]\n"
             "Type=Application\n"
             f"Name={pkg.name}\n"
             f"Comment={pkg.summary[:120]}\n"
-            f"Exec={path} %U\n"
+            f'Exec="{exec_target}" %U\n'
             "Icon=application-x-executable\n"
             "Terminal=false\n"
             "Categories=Utility;\n"
             "X-Brim-Managed=true\n"
         )
-        os.chmod(dest, 0o755)
+        os.chmod(dest, 0o644)
         return dest
+
+    def installed_files(self, pkg: Package) -> list[str]:
+        path = pkg.extra.get("path", "")
+        files = [path] if path else []
+        entry = DESKTOP_DIR / f"brim-{pkg.key}.desktop"
+        if entry.exists():
+            files.append(str(entry))
+        return files
 
     def install_cmd(self, pkgs: list[Package]) -> list[str]:
         """Handled natively by the transaction runner, not through a shell."""

@@ -105,6 +105,7 @@ class Source:
     description: str = ""
     url: str = ""
     removable: bool = False
+    toggleable: bool = True
 
 
 class Backend(ABC):
@@ -150,6 +151,10 @@ class Backend(ABC):
         selected row it costs nothing.
         """
         return {}
+
+    def installed_files(self, pkg: Package) -> list[str]:
+        """Return paths installed on disk by this package, when supported."""
+        return []
 
     def preview(self, action: str, pkgs: list[Package]) -> "Preview | None":
         """Resolve what a transaction would do, without running it.

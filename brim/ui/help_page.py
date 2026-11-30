@@ -1,20 +1,20 @@
 """Help: what each source is, what it costs you, and how Brim behaves.
 
-The COPR section is deliberately blunt. Community builds are genuinely
-useful and genuinely unreviewed, and a package manager that hides that is
-doing the user a disservice.
+Every community source section (COPR, AUR, Launchpad PPA, Debian Extrepo) is
+deliberately plain and honest. Community repositories are genuinely useful and
+genuinely outside official distribution review, and a good package manager
+never hides that from the user.
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QScrollArea,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
+from ..core.platform import distro_info
 from ..version import __version__
 from . import theme
 
@@ -41,37 +41,30 @@ def _source_color(source: str) -> str:
     return theme.source_color(source).name()
 
 
-def build_html() -> str:
+def build_html(backends) -> str:
+    info = distro_info()
     dnf = _source_color("dnf")
+    apt = _source_color("apt")
+    pacman = _source_color("pacman")
     flatpak = _source_color("flatpak")
     copr = _source_color("copr")
+    aur = _source_color("aur")
+    ppa = _source_color("ppa")
+    extrepo = _source_color("extrepo")
     appimage = _source_color("appimage")
 
-    return f"""{_palette_css()}
-<h1>Brim {__version__}</h1>
-<p>One window over every place Fedora gets software from. Brim is
-<b>for Fedora only</b>. It talks to <code>dnf5</code> and <code>libdnf5</code>
-directly, so it will not work on Debian, Arch, or anything that is not
-RPM and DNF based.</p>
-
-<h2>The four sources</h2>
-
-<h3 style="color:{dnf};">DNF</h3>
+    native = ""
+    if "dnf" in backends:
+        native = f"""
+<h3 style="color:{dnf};">DNF5 (Official &amp; configured repositories)</h3>
 <p>Every repository already enabled on your system: Fedora itself, RPM Fusion,
 any COPR you have turned on, and vendor repos such as Google Chrome. This is
-the safest source. Packages here are built by Fedora or by a repository you
-chose to trust, and they integrate properly with the rest of the system.</p>
+the safest source. Packages here integrate cleanly with the rest of the system.</p>
 
-<h3 style="color:{flatpak};">Flatpak</h3>
-<p>Sandboxed applications from Flathub and any other remote you add. Good for
-desktop apps that want to be newer than Fedora ships, and for anything you
-would rather keep away from the rest of the system. Costs more disk, and each
-app carries its own runtime.</p>
-
-<h3 style="color:{copr};">COPR <span class="warn">read this part</span></h3>
+<h3 style="color:{copr};">COPR <span class="warn">community builds</span></h3>
 <p>COPR is Fedora's community build service. Anyone with a Fedora account can
 publish a repository there. Brim searches <b>all of COPR</b>, not just what you
-have enabled, which is powerful and is also the part that deserves care.</p>
+have enabled, and enables the chosen project automatically when you install.</p>
 
 <table>
   <tr>
@@ -82,73 +75,157 @@ have enabled, which is powerful and is also the part that deserves care.</p>
     <td>
       Software Fedora cannot or will not ship<br>
       Newer versions than the official repos<br>
-      Niche and hardware specific tools<br>
-      Often the only packaged option that exists
+      Niche and hardware-specific tools
     </td>
     <td>
       <b>No review by Fedora.</b> Nobody audits the code or the spec<br>
-      <b>No security promise.</b> Updates arrive only if the owner cares<br>
-      <b>Projects get abandoned</b> and quietly stop building<br>
-      <b>Packages can conflict</b> with official ones and break upgrades<br>
+      <b>Updates depend on the owner</b> and projects can go stale<br>
       <b>Full root at install time</b>, like any RPM
     </td>
   </tr>
 </table>
+<p class="muted">Rule of thumb: prefer Fedora, then RPM Fusion, then Flatpak, then COPR.</p>
+"""
+    elif "apt" in backends:
+        native = f"""
+<h3 style="color:{apt};">APT (Official &amp; configured repositories)</h3>
+<p>Browse packages from your installed APT indexes and preview dependencies
+before applying changes. Open <b>Sources</b> and select <b>Refresh APT indexes</b>
+to check configured repositories for new versions. Brim uses <code>apt-get</code>
+with <code>--no-remove</code> for safe installs and upgrades.</p>
+"""
+        if "ppa" in backends:
+            native += f"""
+<h3 style="color:{ppa};">Launchpad PPA <span class="warn">community repositories</span></h3>
+<p>Personal Package Archives (PPAs) let Ubuntu maintainers and developers publish
+newer software outside official Ubuntu archives. Brim searches public Launchpad
+PPAs (you can also search directly by <code>ppa:owner/name</code>) and lets you
+add or remove PPAs from <b>Sources</b>.</p>
 
-<p><b>Before enabling a COPR, look at the project page.</b> Brim links to it in
-the details pane. Check that builds are recent, that the chroot for your Fedora
-release is actually there, and that the owner looks like someone maintaining it
-rather than someone who pushed once in 2021.</p>
+<table>
+  <tr>
+    <th class="good">What it gives you</th>
+    <th class="warn">What you take on</th>
+  </tr>
+  <tr>
+    <td>
+      Up-to-date apps such as OBS, browsers, drivers and tools<br>
+      Automatic updates through APT once enabled
+    </td>
+    <td>
+      <b>Not reviewed by Ubuntu.</b> Check the Launchpad page first<br>
+      <b>Full root at install time</b>, like any DEB<br>
+      <b>Release upgrades</b> may disable old PPAs automatically
+    </td>
+  </tr>
+</table>
+<p class="muted">Rule of thumb: prefer official Ubuntu repositories, then Flatpak, then trusted PPAs.</p>
+"""
+        elif "extrepo" in backends:
+            native += f"""
+<h3 style="color:{extrepo};">Debian Extrepo <span class="warn">curated external repositories</span></h3>
+<p>Extrepo is Debian's official manager for curated third-party APT repositories
+(such as Brave, VSCodium, LibreWolf, Docker, WineHQ and 300+ others). Brim
+searches the catalog and enables the repository with verified GPG keys via
+<code>extrepo</code>, then refreshes APT so its packages appear in Browse.</p>
 
-<p class="muted">Rule of thumb: prefer Fedora, then RPM Fusion, then Flatpak,
-then COPR. Reach for COPR when the thing you want exists nowhere else.</p>
+<table>
+  <tr>
+    <th class="good">What it gives you</th>
+    <th class="warn">What you take on</th>
+  </tr>
+  <tr>
+    <td>
+      Verified signing keys and clean deb822 repository files<br>
+      Automatic updates through APT once enabled
+    </td>
+    <td>
+      <b>Third-party software</b> built outside Debian's archive<br>
+      <b>Some entries are non-free</b> (clearly marked in the catalog)<br>
+      <b>Full root at install time</b>, like any DEB
+    </td>
+  </tr>
+</table>
+"""
+    elif "pacman" in backends:
+        native = f"""
+<h3 style="color:{pacman};">Pacman (Official Arch repositories)</h3>
+<p>Browse every package in your configured sync databases and packages installed
+locally. Installing or upgrading runs a full system upgrade with
+<code>pacman -Syu</code> to avoid partial upgrades, and removals preview
+affected packages first. You can also run a full upgrade or check orphan packages
+from <b>Sources</b>.</p>
+"""
+        if "aur" in backends:
+            native += f"""
+<h3 style="color:{aur};">AUR <span class="warn">Arch User Repository</span></h3>
+<p>The AUR is Arch's community catalog of build scripts (<code>PKGBUILD</code>s).
+Brim searches AUR live via the official RPC v5 API, displays votes, popularity,
+maintainer and out-of-date flags, and links directly to the <code>PKGBUILD</code>
+so you can inspect what will be built. Installs use <code>paru</code> or
+<code>yay</code> when present, or Arch's built-in <code>git</code> +
+<code>makepkg</code> with <code>pkexec</code>.</p>
+
+<table>
+  <tr>
+    <th class="good">What it gives you</th>
+    <th class="warn">What you take on</th>
+  </tr>
+  <tr>
+    <td>
+      Almost any Linux software packaged for Arch<br>
+      Transparent build scripts you can read before running
+    </td>
+    <td>
+      <b>Unreviewed community scripts.</b> Always check votes and the PKGBUILD<br>
+      <b>Packages build locally</b> (needs <code>base-devel</code> and <code>git</code>)<br>
+      <b>Full root at install time</b> when pacman installs the built package
+    </td>
+  </tr>
+</table>
+<p class="muted">Rule of thumb: prefer official Arch repos, then Flatpak, then well-maintained AUR packages.</p>
+"""
+    else:
+        native = "<p>Native package management is unavailable on this system.</p>"
+
+    return f"""{_palette_css()}
+<h1>Brim {__version__}</h1>
+<p class="muted">Detected system: <b>{info.pretty_name}</b> &middot; Desktop: <b>{info.desktop}</b></p>
+
+<h2>How Brim works (no mysteries)</h2>
+<ul>
+  <li><b>One search box:</b> searches your distro's official repos, community source, Flatpak and AppImageHub at once.</li>
+  <li><b>No black box:</b> before anything touches your system, Brim shows the dependencies and the <b>exact command</b> that will run.</li>
+  <li><b>Inspect installed files:</b> select any installed package (or right-click a row) and open <b>Files</b> to see every binary and path on disk.</li>
+  <li><b>Local package files:</b> use <b>Install file…</b> in the toolbar to install a downloaded <code>.rpm</code>, <code>.deb</code>, <code>.pkg.tar.zst</code> or <code>.AppImage</code>.</li>
+</ul>
+
+<h2>Software sources</h2>
+{native}
+<h3 style="color:{flatpak};">Flatpak</h3>
+<p>Sandboxed applications from Flathub and any other remote you add. Good for
+desktop apps that want to be newer than your distribution ships, and for anything you
+would rather keep isolated from the rest of the system.</p>
 
 <h3 style="color:{appimage};">AppImage</h3>
-<p>Single file applications from the community AppImageHub catalog. Nothing is
-installed system wide: Brim downloads the file to <code>~/Applications</code>,
-marks it executable and writes a launcher entry. Same caution as COPR applies,
-since these come straight from upstream with no distribution in between. Some
-catalog entries have no download link at all, and Brim labels those rather than
-guessing.</p>
-
-<h2>How the search works</h2>
-<p>Typing runs three passes that fill in as they finish:</p>
-<table>
-  <tr><td><b>Instant</b></td><td>Name and summary across everything already indexed</td></tr>
-  <tr><td><b>By content</b></td><td>Packages that ship a matching command, provide a
-      matching library, or describe themselves that way. Searching
-      <code>screen record</code> finds <code>wf-recorder</code>; searching
-      <code>ffmpeg</code> finds everything that links against it</td></tr>
-  <tr><td><b>Network</b></td><td>All of COPR, the Flatpak remotes and the AppImage
-      catalog</td></tr>
-</table>
-
-<h2>Transactions</h2>
-<p>Anything touching RPM runs through <code>pkexec</code>, so you get the normal
-authentication prompt and the real <code>dnf</code> output streamed live. Your
-<code>/etc/dnf/dnf.conf</code> stays in charge: <code>excludepkgs</code> and
-every other rule you set still applies. Brim never works around your own
-configuration.</p>
-
-<h2>Updates</h2>
-<p>Brim checks its own sources on the schedule you pick in Settings, and it can
-update itself from the project release page. You choose whether that check is
-manual, on startup, or on an interval. Automatic application only runs
-unattended for Flatpak and AppImage, because anything RPM needs an
-authentication prompt by design.</p>
+<p>Single-file applications from the community AppImageHub catalog. Nothing is
+installed system-wide: Brim downloads the file to <code>~/Applications</code>,
+marks it executable and writes a launcher entry.</p>
 
 <h2>Keyboard</h2>
 <table>
   <tr><td><code>Ctrl+F</code></td><td>Focus the search box</td></tr>
   <tr><td><code>Ctrl+L</code></td><td>Clear the search</td></tr>
   <tr><td><code>F5</code></td><td>Reload every source</td></tr>
+  <tr><td><code>F1</code></td><td>Open this guide</td></tr>
 </table>
 """
 
 
 class HelpPage(QWidget):
-    def __init__(self, parent=None) -> None:
+    def __init__(self, catalog, parent=None) -> None:
         super().__init__(parent)
+        self.catalog = catalog
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
@@ -161,4 +238,4 @@ class HelpPage(QWidget):
 
     def refresh(self) -> None:
         """Rebuilt on show so the colours follow the current palette."""
-        self.view.setHtml(build_html())
+        self.view.setHtml(build_html(self.catalog.backends))

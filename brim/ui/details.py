@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from html import escape
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from ..backends.base import Package, State
 from . import theme
-from .threads import Worker, stop_thread
+from .threads import Worker, stop_all, stop_thread
 
 
 def _when(stamp: int) -> str:
@@ -72,6 +73,7 @@ class DetailsPane(QWidget):
         self._pkg: Package | None = None
         self._catalog = catalog
         self._loader: DetailsLoader | None = None
+        self._retiring: list[DetailsLoader] = []
         self._info: dict = {}
         self.setMinimumWidth(320)
 
@@ -115,13 +117,17 @@ class DetailsPane(QWidget):
         self.btn_primary.setIcon(theme.icon("download"))
         self.btn_secondary = QPushButton("Remove")
         self.btn_secondary.setIcon(theme.icon("edit-delete"))
-        for btn in (self.btn_primary, self.btn_secondary):
+        self.btn_files = QPushButton("Files")
+        self.btn_files.setIcon(theme.icon("document-open"))
+        self.btn_files.setToolTip("Inspect every file installed on disk by this package")
+        for btn in (self.btn_primary, self.btn_secondary, self.btn_files):
             btn.setMinimumHeight(32)
             actions.addWidget(btn)
         root.addLayout(actions)
 
         self.btn_primary.clicked.connect(self._primary)
         self.btn_secondary.clicked.connect(self._secondary)
+        self.btn_files.clicked.connect(self._show_files)
         self.set_package(None)
 
     def _primary(self) -> None:
@@ -136,6 +142,16 @@ class DetailsPane(QWidget):
         if self._pkg:
             self.remove_requested.emit(self._pkg)
 
+    def _show_files(self) -> None:
+        if not self._pkg or self._catalog is None:
+            return
+        backend = self._catalog.backends.get(self._pkg.source)
+        if backend is None:
+            return
+        from .files_dialog import FilesDialog
+
+        FilesDialog(self._pkg, backend, self).exec()
+
     def set_package(self, pkg: Package | None) -> None:
         self._pkg = pkg
         if pkg is None:
@@ -145,6 +161,7 @@ class DetailsPane(QWidget):
             self.body.setHtml("")
             self.btn_primary.setEnabled(False)
             self.btn_secondary.setEnabled(False)
+            self.btn_files.setVisible(False)
             return
 
         self.title.setText(pkg.name)
@@ -155,18 +172,35 @@ class DetailsPane(QWidget):
         self._load_details(pkg)
 
         installable = pkg.extra.get("installable", True)
-        if pkg.state is State.UPGRADABLE:
-            self.btn_primary.setText(f"Update to {pkg.version}")
-            self.btn_primary.setIcon(theme.icon("system-software-update"))
-            self.btn_primary.setEnabled(True)
-        elif pkg.installed:
-            self.btn_primary.setText("Installed")
-            self.btn_primary.setEnabled(False)
+        if pkg.source == "extrepo":
+            if pkg.installed:
+                self.btn_primary.setText("Enabled")
+                self.btn_primary.setEnabled(False)
+                self.btn_secondary.setText("Disable repo")
+                self.btn_secondary.setEnabled(True)
+            else:
+                self.btn_primary.setText("Enable repo")
+                self.btn_primary.setIcon(theme.icon("download"))
+                self.btn_primary.setEnabled(True)
+                self.btn_secondary.setText("Remove")
+                self.btn_secondary.setEnabled(False)
         else:
-            self.btn_primary.setText("Install")
-            self.btn_primary.setIcon(theme.icon("download"))
-            self.btn_primary.setEnabled(bool(installable))
-        self.btn_secondary.setEnabled(pkg.installed)
+            self.btn_secondary.setText("Remove")
+            if pkg.state is State.UPGRADABLE:
+                self.btn_primary.setText(f"Update to {pkg.version}")
+                self.btn_primary.setIcon(theme.icon("system-software-update"))
+                self.btn_primary.setEnabled(True)
+            elif pkg.installed:
+                self.btn_primary.setText("Installed")
+                self.btn_primary.setEnabled(False)
+            else:
+                self.btn_primary.setText("Install")
+                self.btn_primary.setIcon(theme.icon("download"))
+                self.btn_primary.setEnabled(bool(installable))
+            self.btn_secondary.setEnabled(pkg.installed)
+
+        can_inspect = pkg.installed and pkg.source in ("dnf", "apt", "pacman", "appimage")
+        self.btn_files.setVisible(can_inspect)
 
     def _load_details(self, pkg: Package) -> None:
         if self._catalog is None:
@@ -175,17 +209,25 @@ class DetailsPane(QWidget):
         if backend is None:
             return
         if self._loader and self._loader.isRunning():
+            previous = self._loader
             try:
-                self._loader.done.disconnect()
+                previous.done.disconnect()
             except RuntimeError:
                 pass
-            stop_thread(self._loader, grace_ms=200)
+            if not stop_thread(previous, grace_ms=150):
+                # Keep a strong reference until the C++ thread finishes so Python
+                # never garbage-collects a live QThread while a network call lands.
+                self._retiring.append(previous)
+                previous.finished.connect(
+                    lambda thr=previous: self._retiring.remove(thr) if thr in self._retiring else None
+                )
         self._loader = DetailsLoader(backend, pkg)
         self._loader.done.connect(self._on_details)
         self._loader.start()
 
     def shutdown(self) -> None:
-        stop_thread(self._loader)
+        stop_all(self._loader, *list(self._retiring))
+        self._retiring.clear()
 
     def _on_details(self, key: str, info: dict) -> None:
         if not self._pkg or key != f"{self._pkg.source}::{self._pkg.key}":
@@ -201,13 +243,21 @@ class DetailsPane(QWidget):
             f'<span style="color:{src.name()};font-weight:600;">'
             f"{theme.SOURCE_LABELS.get(pkg.source, pkg.source)}</span>"
         )
-        chips.append(f'<span style="opacity:0.75;">{pkg.origin}</span>')
+        chips.append(f'<span style="opacity:0.75;">{escape(pkg.origin)}</span>')
         if pkg.state is State.UPGRADABLE:
             col = theme.state_color("upgradable")
             chips.append(f'<span style="color:{col.name()};font-weight:600;">Update</span>')
         elif pkg.installed:
             col = theme.state_color("installed")
             chips.append(f'<span style="color:{col.name()};font-weight:600;">Installed</span>')
+        if pkg.source in theme.COMMUNITY_SOURCES:
+            col = theme.state_color("upgradable")
+            chips.append(f'<span style="color:{col.name()};font-weight:600;">Community</span>')
+        elif pkg.source == "flatpak":
+            chips.append('<span style="opacity:0.75;">Sandboxed</span>')
+        if pkg.extra.get("out_of_date"):
+            col = theme.state_color("upgradable")
+            chips.append(f'<span style="color:{col.name()};font-weight:600;">Flagged out of date</span>')
         if pkg.extra.get("installable") is False:
             chips.append('<span style="opacity:0.75;">no automatic download</span>')
         if pkg.source == "copr" and not pkg.extra.get("repo_enabled", True):
@@ -230,16 +280,17 @@ class DetailsPane(QWidget):
             up = theme.state_color("upgradable").name()
             row(
                 "Change",
-                f'{pkg.installed_version} <span style="color:{up};font-weight:600;">'
-                f"to {pkg.version}</span>",
+                f'{escape(pkg.installed_version)} <span style="color:{up};font-weight:600;">'
+                f"to {escape(pkg.version)}</span>",
             )
         else:
-            row("Version", pkg.version)
+            row("Version", escape(pkg.version))
 
-        row("Source", theme.SOURCE_LABELS.get(pkg.source, pkg.source))
-        row("Origin", pkg.origin)
-        if pkg.arch:
-            row("Architecture", pkg.arch)
+        row("Source", escape(theme.SOURCE_LABELS.get(pkg.source, pkg.source)))
+        row("Origin", escape(pkg.origin))
+        arch = info.get("arch") or pkg.arch
+        if arch:
+            row("Architecture", escape(arch))
 
         built = _when(info.get("build_time", 0))
         if built:
@@ -252,27 +303,40 @@ class DetailsPane(QWidget):
         if size:
             row("Size on disk" if pkg.installed else "Download", theme.human_size(size))
         if info.get("packager"):
-            row("Packaged by", info["packager"])
-        if pkg.license:
-            row("License", pkg.license)
-        if pkg.url:
-            row("Homepage", f'<a href="{pkg.url}">{pkg.url}</a>')
+            row("Packaged by", escape(info["packager"]))
+        license_text = info.get("license") or pkg.license
+        if license_text:
+            row("License", escape(license_text))
+        url = info.get("url") or pkg.url
+        if url:
+            row("Homepage", f'<a href="{escape(url)}">{escape(url)}</a>')
+        upstream = info.get("upstream_url") or pkg.extra.get("upstream_url")
+        if upstream and upstream != url:
+            row("Upstream", f'<a href="{escape(upstream)}">{escape(upstream)}</a>')
+        pkgbuild = info.get("pkgbuild_url") or pkg.extra.get("pkgbuild_url")
+        if pkgbuild:
+            row("PKGBUILD", f'<a href="{escape(pkgbuild)}">Inspect build script on AUR</a>')
+        if pkg.source == "aur":
+            votes = info.get("votes", pkg.extra.get("votes"))
+            pop = info.get("popularity", pkg.extra.get("popularity"))
+            if votes is not None:
+                row("Community", f"{votes} vote(s) &middot; popularity {float(pop or 0):.2f}")
         if info.get("source_rpm"):
-            row("Source RPM", f"<code>{info['source_rpm']}</code>")
+            row("Source RPM", f"<code>{escape(info['source_rpm'])}</code>")
         if pkg.extra.get("path"):
-            row("Path", pkg.extra["path"])
+            row("Path", escape(str(pkg.extra["path"])))
         if pkg.extra.get("match_reason"):
-            row("Matched because it", pkg.extra["match_reason"])
+            row("Matched because it", escape(str(pkg.extra["match_reason"])))
 
         versions = pkg.extra.get("installed_versions")
         if versions:
-            row("Installed versions", f"{len(versions)}: " + ", ".join(versions))
+            row("Installed versions", f"{len(versions)}: " + ", ".join(escape(v) for v in versions))
 
         html = f"<table style='border-collapse:collapse;'>{''.join(rows)}</table>"
 
-        desc = (pkg.description or "").strip()
+        desc = (info.get("description") or pkg.description or "").strip()
         if desc:
-            safe = desc.replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+            safe = escape(desc).replace("\n", "<br>")
             html += f"<p style='margin-top:14px;'>{safe}</p>"
 
         requires = info.get("requires") or []
@@ -280,7 +344,7 @@ class DetailsPane(QWidget):
         if requires or recommends:
             html += "<p style='margin-top:16px;opacity:0.7;'><b>Needs</b></p>"
             if requires:
-                shown = ", ".join(f"<code>{r}</code>" for r in requires[:24])
+                shown = ", ".join(f"<code>{escape(r)}</code>" for r in requires[:24])
                 more = (
                     f" <span style='opacity:0.6'>and {len(requires) - 24} more</span>"
                     if len(requires) > 24
@@ -288,16 +352,17 @@ class DetailsPane(QWidget):
                 )
                 html += f"<p style='margin:2px 0;'>{shown}{more}</p>"
             if recommends:
-                shown = ", ".join(f"<code>{r}</code>" for r in recommends[:12])
+                shown = ", ".join(f"<code>{escape(r)}</code>" for r in recommends[:12])
                 html += (
                     "<p style='margin:6px 0 0 0;opacity:0.75;'>"
                     f"Suggested alongside: {shown}</p>"
                 )
-            html += (
-                "<p style='margin:6px 0 0 0;opacity:0.6;'>"
-                "Anything missing is pulled in automatically. Brim shows you the "
-                "full list before it runs.</p>"
-            )
+            if pkg.source in ("dnf", "apt"):
+                label = theme.SOURCE_LABELS.get(pkg.source, pkg.source)
+                html += (
+                    "<p style='margin:6px 0 0 0;opacity:0.6;'>"
+                    f"{label} resolves the full dependency list in the transaction preview.</p>"
+                )
 
         changelog = info.get("changelog") or []
         if changelog:

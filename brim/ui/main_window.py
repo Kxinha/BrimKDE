@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -17,12 +20,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..backends.base import Package
-from ..core.transaction import Action, CommandRunner, TransactionRunner
+from ..core.platform import distro_info
+from ..core.transaction import Action, CommandRunner, LocalFileRunner, TransactionRunner
 from . import theme
 from .browse_page import BrowsePage
 from .help_page import HelpPage
 from .output_dialog import OutputDialog
-from .preview_dialog import PreviewDialog
+from .preview_dialog import PreviewDialog, full_system_upgrade
 from .threads import Worker, stop_all
 from .settings_page import SettingsPage
 from .sources_page import SourcesPage
@@ -40,6 +44,14 @@ class CatalogLoader(Worker):
 
     def run(self) -> None:
         packages = self.catalog.reload(self.enabled)
+        if "copr" in self.enabled:
+            dnf = self.catalog.backends.get("dnf")
+            if dnf is not None:
+                try:
+                    ids = {source.key for source in dnf.sources() if source.enabled}
+                except Exception:
+                    ids = set()
+                self.catalog.backends["copr"].enabled_repo_ids = ids
         self.done.emit(packages, dict(self.catalog.errors))
 
 
@@ -80,7 +92,7 @@ class MainWindow(QMainWindow):
         self.browse = BrowsePage(catalog, config, self)
         self.sources = SourcesPage(catalog, config, self)
         self.settings = SettingsPage(catalog, config, self)
-        self.help = HelpPage(self)
+        self.help = HelpPage(catalog, self)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self.browse)
@@ -137,6 +149,11 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy())
         bar.addWidget(spacer)
 
+        self.act_install_file = QAction(theme.icon("document-open"), "Install file…", self)
+        self.act_install_file.setToolTip("Install a downloaded package (.rpm, .deb, .pkg.tar.zst or .AppImage)")
+        self.act_install_file.triggered.connect(self.install_local_file)
+        bar.addAction(self.act_install_file)
+
         self.act_updates = QAction(
             theme.icon("system-software-update"), "Updates", self
         )
@@ -159,6 +176,10 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status)
         self.status_label = QLabel("Starting")
         self.status.addWidget(self.status_label, 1)
+        info = distro_info()
+        self.distro_label = QLabel(f"{info.pretty_name} · {info.desktop}")
+        self.distro_label.setStyleSheet("opacity: 0.7; padding-right: 10px;")
+        self.status.addPermanentWidget(self.distro_label)
         self.update_label = QLabel("")
         self.status.addPermanentWidget(self.update_label)
 
@@ -177,6 +198,7 @@ class MainWindow(QMainWindow):
         self.sources.backends_changed.connect(self._on_backends_changed)
         self.browse.sources_changed.connect(self._sync_source_toggles)
         self.browse.reload_requested.connect(lambda: self.reload())
+        self.browse.open_help_requested.connect(lambda: self.go(PAGE_HELP))
         self.settings.backends_changed.connect(self._on_backends_changed)
         self.settings.update_available.connect(self._on_brim_update)
         self.settings.update_mode_changed.connect(self._arm_self_update_timer)
@@ -264,6 +286,13 @@ class MainWindow(QMainWindow):
             self.tray.set_update_count(count)
             if quiet and count and self.config.get("notify_updates"):
                 self.tray.notify_updates(count)
+        elif quiet and count and self.config.get("notify_updates"):
+            plural = "s" if count != 1 else ""
+            theme.desktop_notify(
+                "Brim",
+                f"{count} update{plural} ready to install",
+                "system-software-update",
+            )
 
         if errors:
             detail = "; ".join(f"{k}: {v[:80]}" for k, v in errors.items())
@@ -313,6 +342,13 @@ class MainWindow(QMainWindow):
             self.tray.set_update_count(count)
             if quiet and self.config.get("notify_updates"):
                 self.tray.notify_updates(count)
+        elif quiet and self.config.get("notify_updates"):
+            plural = "s" if count != 1 else ""
+            theme.desktop_notify(
+                "Brim",
+                f"{count} update{plural} ready to install",
+                "system-software-update",
+            )
 
     def _sync_source_toggles(self) -> None:
         """Chips changed: mirror them everywhere, without reloading."""
@@ -320,10 +356,11 @@ class MainWindow(QMainWindow):
             box.blockSignals(True)
             box.setChecked(self.config.backend_enabled(bid))
             box.blockSignals(False)
-        if hasattr(self.sources, "chk_copr"):
-            self.sources.chk_copr.blockSignals(True)
-            self.sources.chk_copr.setChecked(self.config.backend_enabled("copr"))
-            self.sources.chk_copr.blockSignals(False)
+        cid = getattr(self.sources, "_community_id", None)
+        if cid and hasattr(self.sources, "chk_community"):
+            self.sources.chk_community.blockSignals(True)
+            self.sources.chk_community.setChecked(self.config.backend_enabled(cid))
+            self.sources.chk_community.blockSignals(False)
 
     def _on_backends_changed(self) -> None:
         """Keep the chips, the settings boxes and the sources page in step."""
@@ -335,11 +372,12 @@ class MainWindow(QMainWindow):
             box.blockSignals(True)
             box.setChecked(self.config.backend_enabled(bid))
             box.blockSignals(False)
-        if hasattr(self.sources, "chk_copr"):
-            self.sources.chk_copr.blockSignals(True)
-            self.sources.chk_copr.setChecked(self.config.backend_enabled("copr"))
-            self.sources.chk_copr.blockSignals(False)
-            self.sources._refresh_copr_note()
+        cid = getattr(self.sources, "_community_id", None)
+        if cid and hasattr(self.sources, "chk_community"):
+            self.sources.chk_community.blockSignals(True)
+            self.sources.chk_community.setChecked(self.config.backend_enabled(cid))
+            self.sources.chk_community.blockSignals(False)
+            self.sources._refresh_community_note()
         self.reload()
 
     def _arm_timer(self) -> None:
@@ -366,13 +404,20 @@ class MainWindow(QMainWindow):
         )
         self.act_settings.setIcon(theme.icon("system-software-update"))
         self.act_settings.setToolTip(f"Brim {version} is available")
-        if self.tray and self.config.get("self_update_notify"):
-            self.tray.showMessage(
-                "Brim update",
-                f"Brim {version} is available. Open Settings to install it.",
-                theme.icon("system-software-update"),
-                9000,
-            )
+        if self.config.get("self_update_notify"):
+            if self.tray:
+                self.tray.showMessage(
+                    "Brim update",
+                    f"Brim {version} is available. Open Settings to install it.",
+                    theme.icon("system-software-update"),
+                    9000,
+                )
+            else:
+                theme.desktop_notify(
+                    "Brim update",
+                    f"Brim {version} is available. Open Settings to install it.",
+                    "system-software-update",
+                )
 
     # transactions
 
@@ -380,7 +425,8 @@ class MainWindow(QMainWindow):
         packages = [p for p in packages if p]
         if not packages:
             return
-        if self.config.get("confirm_transactions") and not self._confirm(action, packages):
+        confirm = self.config.get("confirm_transactions") or full_system_upgrade(action, packages)
+        if confirm and not self._confirm(action, packages):
             return
 
         dialog = OutputDialog(f"{action.title()} packages", self)
@@ -416,6 +462,39 @@ class MainWindow(QMainWindow):
         self.sources.reload()
         self.reload()
 
+    def install_local_file(self) -> None:
+        """Pick a local .rpm, .deb, .pkg.tar.zst or .AppImage file and install it cleanly."""
+        filters = []
+        if "dnf" in self.catalog.backends:
+            filters.append("RPM packages (*.rpm)")
+        if "apt" in self.catalog.backends:
+            filters.append("Debian packages (*.deb)")
+        if "pacman" in self.catalog.backends:
+            filters.append("Pacman packages (*.pkg.tar.zst *.pkg.tar.xz *.pkg.tar.gz)")
+        filters.append("AppImages (*.AppImage *.appimage)")
+        filters.append("All supported packages (*.rpm *.deb *.pkg.tar.zst *.AppImage)")
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Install local package file", str(Path.home() / "Downloads"), ";;".join(filters)
+        )
+        if not path_str:
+            return
+        chosen = Path(path_str)
+        confirm = QMessageBox.question(
+            self,
+            "Install local package",
+            f"Install {chosen.name}?\n\n"
+            "Brim will verify or stage the file safely and display the exact output.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        dialog = OutputDialog(f"Installing {chosen.name}", self)
+        self._runner = LocalFileRunner(chosen, self.catalog.backends, self)
+        dialog.attach(self._runner)
+        dialog.exec()
+        self.reload()
+
     # lifecycle
 
     def shutdown(self) -> None:
@@ -428,6 +507,16 @@ class MainWindow(QMainWindow):
             getattr(self.settings, "_check_thread", None),
             getattr(self.settings, "_apply_thread", None),
         )
+
+    def changeEvent(self, event) -> None:
+        if event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.ApplicationPaletteChange,
+        ):
+            for chip in self.browse.chips.values():
+                chip.restyle()
+            self.help.refresh()
+        super().changeEvent(event)
 
     def closeEvent(self, event) -> None:
         if self.tray and self.config.get("close_to_tray") and self.tray.isVisible():

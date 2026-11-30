@@ -6,13 +6,27 @@ import json
 import os
 from pathlib import Path
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "brim"
+from .launcher import desktop_exec_path
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CONFIG_DIR = CONFIG_HOME / "brim"
 CONFIG_FILE = CONFIG_DIR / "config.json"
-AUTOSTART_DIR = Path.home() / ".config/autostart"
+AUTOSTART_DIR = CONFIG_HOME / "autostart"
 AUTOSTART_FILE = AUTOSTART_DIR / "brim.desktop"
 
 DEFAULTS: dict = {
-    "backends": {"dnf": True, "flatpak": True, "copr": True, "appimage": True},
+    "backends": {
+        "dnf": True,
+        "apt": True,
+        "pacman": True,
+        "copr": True,
+        "aur": True,
+        "ppa": True,
+        "extrepo": True,
+        "flatpak": True,
+        "appimage": True,
+    },
+    "hide_welcome_tip": False,
     "start_in_tray": False,
     "close_to_tray": True,
     "check_updates_on_start": True,
@@ -79,13 +93,14 @@ class Config:
         if not enabled:
             AUTOSTART_FILE.unlink(missing_ok=True)
             return
+        exec_value = desktop_exec_path(exec_path)
         AUTOSTART_DIR.mkdir(parents=True, exist_ok=True)
         AUTOSTART_FILE.write_text(
             "[Desktop Entry]\n"
             "Type=Application\n"
             "Name=Brim\n"
-            "Comment=Unified package manager for Fedora\n"
-            f"Exec={exec_path} --tray\n"
+            "Comment=Unified Linux package manager\n"
+            f'Exec="{exec_value}" --tray\n'
             "Icon=brim\n"
             "Terminal=false\n"
             "X-GNOME-Autostart-enabled=true\n"

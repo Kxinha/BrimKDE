@@ -14,7 +14,7 @@ mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS,BUILDROOT} "$TOP/$NAME"
 
 # Only what the package ships. No .git, no caches, no build output.
 tar --exclude-vcs --exclude='__pycache__' --exclude='dist' --exclude='*.pyc' \
-    -C "$SRC" -cf - brim data README.md LICENSE \
+    -C "$SRC" -cf - brim data packaging/stage.sh README.md LICENSE \
   | tar -C "$TOP/$NAME" -xf -
 
 tar -C "$TOP" -czf "$TOP/SOURCES/$NAME.tar.gz" "$NAME"
