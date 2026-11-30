@@ -2,39 +2,33 @@
 %global appdir  %{_prefix}/lib/%{appname}
 
 Name:           brim
-Version:        1.0.6
+Version:        1.1.0
 Release:        1%{?dist}
-Summary:        Unified package manager for Fedora: DNF, Flatpak, COPR and AppImage in one window
+Summary:        Graphical package manager for Linux desktops
 
 License:        GPL-3.0-or-later
-URL:            https://github.com/gabrielmf1998/Brim-KDE-Fedora-Package
+URL:            https://github.com/Kxinha/Brim-KDE-Fedora-Package
 Source0:        %{name}-%{version}.tar.gz
 
 BuildArch:      noarch
 BuildRequires:  desktop-file-utils
 
-Requires:       python3 >= 3.9
+Requires:       python3 >= 3.10
 Requires:       python3-pyside6
+Requires:       qt6-qtsvg
 Requires:       python3-libdnf5 >= 5.4.0
 Requires:       hicolor-icon-theme
 
 Recommends:     flatpak
-Recommends:     polkit
+Requires:       polkit
+Requires:       dnf5
+Recommends:     qt6-qtwayland
 Recommends:     breeze-icon-theme
 
 %description
-Brim searches DNF, Flatpak, COPR and AppImage from a single box, shows what is
-installed and exactly what a transaction will change, and applies it.
-
-It reads libdnf5 directly rather than going through a daemon, so a full index
-of every enabled repository is ready in well under a second. COPR is searched
-across every public project, not only the ones already enabled, and AppImages
-are resolved from the community catalog.
-
-Transactions touching RPM run through pkexec, so the usual authentication
-prompt appears and every rule in dnf.conf, excludepkgs included, still applies.
-
-Brim is for Fedora and other DNF5 based systems only.
+Browse, install and update packages from the native package manager, community
+repositories (COPR, AUR, Launchpad PPA, Debian Extrepo), Flatpak and AppImage
+on GNOME and KDE Plasma.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -43,23 +37,7 @@ Brim is for Fedora and other DNF5 based systems only.
 # Pure Python, nothing to compile.
 
 %install
-install -d %{buildroot}%{appdir}
-cp -a brim %{buildroot}%{appdir}/brim
-
-install -d %{buildroot}%{_bindir}
-cat > %{buildroot}%{_bindir}/%{appname} <<'LAUNCH'
-#!/usr/bin/sh
-exec /usr/bin/python3 -P -c 'import sys; sys.path.insert(0, "/usr/lib/brim"); from brim.app import main; sys.exit(main())' "$@"
-LAUNCH
-chmod 0755 %{buildroot}%{_bindir}/%{appname}
-
-install -d %{buildroot}%{_datadir}/applications
-sed 's|BRIM_EXEC|%{_bindir}/%{appname}|' data/brim.desktop \
-    > %{buildroot}%{_datadir}/applications/%{appname}.desktop
-
-install -d %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
-install -m 0644 data/icons/brim.svg \
-    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{appname}.svg
+./packaging/stage.sh "%{buildroot}"
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{appname}.desktop
@@ -74,6 +52,14 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{appname}.desktop
 %{_datadir}/icons/hicolor/scalable/apps/%{appname}.svg
 
 %changelog
+* Mon Nov 30 2026 Kxinha <kxinha@users.noreply.github.com> - 1.1.0-1
+- Universal multi-distro support: DNF5+COPR (Fedora), APT+PPA (Ubuntu),
+  APT+Extrepo (Debian), Pacman+AUR (Arch), plus Flatpak and AppImage
+- Full GNOME (Adwaita) and KDE Plasma (Breeze) desktop, Wayland, SVG, and live
+  light/dark theme integration
+- Zero-mystery UX: exact command preview, installed files inspector, local
+  package file installer, trust badges, and distro-aware maintenance actions
+
 * Sun Sep 20 2026 kxinha <gabriel17166@gmail.com> - 1.0.6-1
 - Installing the RPM clears a leftover user level AppImage launcher, which
   otherwise shadows the system menu entry and can point at a deleted file

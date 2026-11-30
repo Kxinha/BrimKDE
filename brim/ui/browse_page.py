@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+import os
+import shlex
+
+from PySide6.QtCore import QThread, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -21,7 +25,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..backends.base import Package
+from ..backends.base import Package, State
+from ..core.platform import distro_info
 from . import theme
 from .threads import Worker, stop_all
 from .details import DetailsPane
@@ -46,7 +51,8 @@ STATUSES = [
 
 # Which phase covers which source, so the chips can say what is still working.
 DEEP_SOURCES = frozenset({"dnf"})
-REMOTE_SOURCES = frozenset({"copr", "flatpak", "appimage"})
+REMOTE_SOURCES = frozenset({"copr", "aur", "ppa", "extrepo", "flatpak", "appimage"})
+SEARCH_ONLY_SOURCES = frozenset({"copr", "aur", "ppa", "extrepo"})
 
 
 class DeepSearch(Worker):
@@ -105,6 +111,7 @@ class SourceChip(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(30)
         self._busy = False
+        self._css = ""
         self.set_state(0, 0, False, False)
         self.restyle()
 
@@ -113,11 +120,13 @@ class SourceChip(QPushButton):
     ) -> None:
         self._busy = busy
 
+        desc = theme.SOURCE_DESCRIPTIONS.get(self.source_id, "")
+        suffix = f"\n{desc}" if desc else ""
         if not self.isChecked():
             # A zero here would read as "found nothing" rather than "not asked".
             self.setText(f"{self.base_label}  off")
             self.setToolTip(
-                f"{self.base_label} is switched off. Click to include it."
+                f"{self.base_label} is switched off. Click to include it.{suffix}"
             )
             return
 
@@ -132,13 +141,13 @@ class SourceChip(QPushButton):
 
         if searching:
             if busy:
-                self.setToolTip(f"Still searching {self.base_label}")
+                self.setToolTip(f"Still searching {self.base_label}{suffix}")
             elif shown:
-                self.setToolTip(f"{shown} match(es) from {self.base_label}")
+                self.setToolTip(f"{shown} match(es) from {self.base_label}{suffix}")
             else:
-                self.setToolTip(f"Searched {self.base_label}, nothing matched")
+                self.setToolTip(f"Searched {self.base_label}, nothing matched{suffix}")
         else:
-            self.setToolTip(f"{shown} package(s) from {self.base_label}")
+            self.setToolTip(f"{shown} package(s) from {self.base_label}{suffix}")
 
     def set_unavailable(self, reason: str) -> None:
         self.setEnabled(False)
@@ -148,8 +157,7 @@ class SourceChip(QPushButton):
     def restyle(self) -> None:
         tint = theme.source_tint(self.source_id)
         fg = theme.source_color(self.source_id)
-        self.setStyleSheet(
-            f"""
+        css = f"""
             QPushButton {{
                 border: 1px solid palette(mid);
                 border-radius: 15px;
@@ -164,13 +172,16 @@ class SourceChip(QPushButton):
             }}
             QPushButton:disabled {{ opacity: 0.4; }}
             """
-        )
+        if css != self._css:
+            self._css = css
+            self.setStyleSheet(css)
 
 
 class BrowsePage(QWidget):
     selection_changed = Signal(int)
     sources_changed = Signal()
     reload_requested = Signal()
+    open_help_requested = Signal()
     install_requested = Signal(list)
     remove_requested = Signal(list)
     upgrade_requested = Signal(list)
@@ -191,6 +202,11 @@ class BrowsePage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
+
+        self.welcome_banner = self._build_welcome()
+        root.addWidget(self.welcome_banner)
+        if self.config.get("hide_welcome_tip"):
+            self.welcome_banner.hide()
 
         root.addLayout(self._build_search())
         root.addLayout(self._build_progress())
@@ -216,6 +232,40 @@ class BrowsePage(QWidget):
         QShortcut(QKeySequence("Ctrl+L"), self, self.search.clear)
 
     # construction helpers
+
+    def _build_welcome(self) -> QFrame:
+        """Plain-English first-run guide so the user knows every source at a glance."""
+        frame = QFrame()
+        frame.setFrameShape(QFrame.Shape.StyledPanel)
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(12, 8, 10, 8)
+        row.setSpacing(10)
+
+        info = distro_info()
+        source_names = [b.label for b in self.catalog.backends.values() if b.available]
+        sources_text = " + ".join(source_names) if source_names else "Flatpak + AppImage"
+        text = QLabel(
+            f"<b>{info.pretty_name}</b> ({info.desktop}) &mdash; using <b>{sources_text}</b>. "
+            "Type to search official &amp; community sources together, right-click any package for "
+            "files or CLI commands, and review dependencies before anything runs."
+        )
+        text.setWordWrap(True)
+        text.setTextFormat(Qt.TextFormat.RichText)
+        row.addWidget(text, 1)
+
+        btn_guide = QPushButton("Guide (F1)")
+        btn_guide.setIcon(theme.icon("help-contents"))
+        btn_guide.clicked.connect(self.open_help_requested.emit)
+        row.addWidget(btn_guide)
+
+        btn_hide = QPushButton("Got it")
+        btn_hide.clicked.connect(self._dismiss_welcome)
+        row.addWidget(btn_hide)
+        return frame
+
+    def _dismiss_welcome(self) -> None:
+        self.welcome_banner.hide()
+        self.config.set("hide_welcome_tip", True)
 
     def _build_search(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -333,6 +383,8 @@ class BrowsePage(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(26)
         self.table.setFrameShape(QFrame.Shape.StyledPanel)
         self.table.setWordWrap(False)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._row_context_menu)
 
         header = self.table.horizontalHeader()
         # Every column is draggable. Nothing is locked to its contents, which
@@ -506,8 +558,8 @@ class BrowsePage(QWidget):
                 and backend.available
                 and not isinstance(backend, type(None))
             ):
-                # COPR holds nothing locally, so it never needs a reload.
-                if bid != "copr":
+                # Search-only community backends hold nothing locally, so skip full reload.
+                if bid not in SEARCH_ONLY_SOURCES:
                     needs_load = True
 
         self.refilter()
@@ -716,6 +768,80 @@ class BrowsePage(QWidget):
     def _on_row_selected(self) -> None:
         index = self.table.currentIndex()
         self.details.set_package(self.model.package_at(index.row()) if index.isValid() else None)
+
+    def _row_context_menu(self, point) -> None:
+        index = self.table.indexAt(point)
+        if not index.isValid():
+            return
+        pkg = self.model.package_at(index.row())
+        if pkg is None:
+            return
+        self.table.selectRow(index.row())
+
+        menu = QMenu(self)
+        if pkg.state is State.UPGRADABLE:
+            act = QAction(theme.icon("system-software-update"), f"Update {pkg.name}", menu)
+            act.triggered.connect(lambda: self.upgrade_requested.emit([pkg]))
+            menu.addAction(act)
+        elif not pkg.installed:
+            label = f"Enable {pkg.name}" if pkg.source == "extrepo" else f"Install {pkg.name}"
+            act = QAction(theme.icon("download"), label, menu)
+            act.setEnabled(bool(pkg.extra.get("installable", True)))
+            act.triggered.connect(lambda: self.install_requested.emit([pkg]))
+            menu.addAction(act)
+        if pkg.installed:
+            label = f"Disable {pkg.name}" if pkg.source == "extrepo" else f"Remove {pkg.name}"
+            act_rm = QAction(theme.icon("edit-delete"), label, menu)
+            act_rm.triggered.connect(lambda: self.remove_requested.emit([pkg]))
+            menu.addAction(act_rm)
+
+        if pkg.installed and pkg.source in ("dnf", "apt", "pacman", "appimage"):
+            menu.addSeparator()
+            act_files = QAction(theme.icon("document-open"), "Inspect installed files…", menu)
+            act_files.triggered.connect(self.details._show_files)
+            menu.addAction(act_files)
+
+        menu.addSeparator()
+        act_copy_name = QAction(theme.icon("edit-copy"), "Copy package name", menu)
+        act_copy_name.triggered.connect(lambda: QApplication.clipboard().setText(pkg.name))
+        menu.addAction(act_copy_name)
+
+        cli = self._cli_preview(pkg)
+        if cli:
+            act_copy_cmd = QAction(theme.icon("edit-copy"), "Copy CLI command", menu)
+            act_copy_cmd.triggered.connect(lambda: QApplication.clipboard().setText(cli))
+            menu.addAction(act_copy_cmd)
+
+        if pkg.url:
+            act_url = QAction(theme.icon("internet-web-browser"), "Open project page", menu)
+            act_url.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(pkg.url)))
+            menu.addAction(act_url)
+
+        pkgbuild = pkg.extra.get("pkgbuild_url")
+        if pkgbuild:
+            act_pb = QAction(theme.icon("internet-web-browser"), "Inspect PKGBUILD on AUR", menu)
+            act_pb.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(pkgbuild)))
+            menu.addAction(act_pb)
+
+        menu.exec(self.table.viewport().mapToGlobal(point))
+
+    def _cli_preview(self, pkg: Package) -> str:
+        backend = self.catalog.backends.get(pkg.source)
+        if backend is None or pkg.source == "appimage":
+            return ""
+        try:
+            if pkg.state is State.UPGRADABLE:
+                cmd = backend.upgrade_cmd([pkg])
+            elif pkg.installed:
+                cmd = backend.remove_cmd([pkg])
+            else:
+                cmd = backend.install_cmd([pkg])
+        except NotImplementedError:
+            return ""
+        needs_root = backend.needs_root or (pkg.source == "aur" and pkg.installed and not pkg.upgradable)
+        if needs_root and os.geteuid() != 0:
+            cmd = ["pkexec", *cmd]
+        return " ".join(shlex.quote(arg) for arg in cmd)
 
     def _checked_by(self, installed: bool) -> list[Package]:
         picked = self.model.checked_packages()

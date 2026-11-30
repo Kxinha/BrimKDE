@@ -8,6 +8,8 @@ prompt, and so every dnf.conf rule (excludepkgs included) still applies.
 
 from __future__ import annotations
 
+import subprocess
+
 import libdnf5
 
 from .base import Backend, Package, Preview, PreviewItem, Source, State
@@ -27,6 +29,10 @@ class DnfBackend(Backend):
 
     def __init__(self) -> None:
         self._base: libdnf5.base.Base | None = None
+
+    @property
+    def available(self) -> bool:
+        return self.has("dnf5")
 
     def _fresh_base(self, load_available: bool = True) -> libdnf5.base.Base:
         base = libdnf5.base.Base()
@@ -436,14 +442,14 @@ class DnfBackend(Backend):
         return ""
 
     def set_source_enabled(self, key: str, enabled: bool) -> list[str]:
-        return ["dnf", "config-manager", "setopt", f"{key}.enabled={1 if enabled else 0}"]
+        return ["dnf5", "config-manager", "setopt", f"{key}.enabled={1 if enabled else 0}"]
 
     def remove_source(self, key: str) -> list[str]:
         if key.startswith("copr:"):
             # copr:copr.fedorainfracloud.org:owner:project  ->  owner/project
             parts = key.split(":")
             if len(parts) >= 4:
-                return ["dnf", "copr", "remove", "-y", f"{parts[2]}/{parts[3]}"]
+                return ["dnf5", "copr", "remove", "-y", f"{parts[2]}/{parts[3]}"]
         raise NotImplementedError(f"cannot remove repo {key}")
 
     @staticmethod
@@ -451,15 +457,32 @@ class DnfBackend(Backend):
         return f"{p.name}.{p.arch}" if p.arch and p.arch != "noarch" else p.name
 
     def install_cmd(self, pkgs: list[Package]) -> list[str]:
-        return ["dnf", "install", "-y", *[self._spec(p) for p in pkgs]]
+        return ["dnf5", "install", "-y", *[self._spec(p) for p in pkgs]]
 
     def remove_cmd(self, pkgs: list[Package]) -> list[str]:
-        return ["dnf", "remove", "-y", *[self._spec(p) for p in pkgs]]
+        return ["dnf5", "remove", "-y", *[self._spec(p) for p in pkgs]]
 
     def upgrade_cmd(self, pkgs: list[Package]) -> list[str]:
         if not pkgs:
-            return ["dnf", "upgrade", "-y"]
-        return ["dnf", "upgrade", "-y", *[self._spec(p) for p in pkgs]]
+            return ["dnf5", "upgrade", "-y"]
+        return ["dnf5", "upgrade", "-y", *[self._spec(p) for p in pkgs]]
+
+    def installed_files(self, pkg: Package) -> list[str]:
+        if not pkg.installed:
+            return []
+        try:
+            proc = subprocess.run(
+                ["rpm", "-ql", "--", self._spec(pkg)],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=20,
+            )
+            if proc.returncode != 0:
+                return []
+            return [line for line in proc.stdout.splitlines() if line.startswith("/")]
+        except (OSError, subprocess.SubprocessError):
+            return []
 
     def enable_copr(self, owner_project: str) -> list[str]:
-        return ["dnf", "copr", "enable", "-y", owner_project]
+        return ["dnf5", "copr", "enable", "-y", owner_project]

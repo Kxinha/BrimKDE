@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import sys
+import os
+import shutil
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -56,7 +58,8 @@ class SettingsPage(QWidget):
         layout.addWidget(self._build_sources())
         layout.addWidget(self._build_window())
         layout.addWidget(self._build_updates())
-        layout.addWidget(self._build_sideload())
+        if "dnf" in self.catalog.backends:
+            layout.addWidget(self._build_sideload())
         layout.addWidget(self._build_self_update())
         layout.addStretch(1)
 
@@ -101,6 +104,10 @@ class SettingsPage(QWidget):
         self.chk_close.setChecked(self.config.get("close_to_tray"))
         self.chk_close.toggled.connect(lambda v: self.config.set("close_to_tray", v))
         layout.addWidget(self.chk_close)
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            for control in (self.chk_tray, self.chk_close):
+                control.setEnabled(False)
+                control.setToolTip("This session has no system tray.")
 
         self.chk_confirm = QCheckBox("Ask before applying a transaction")
         self.chk_confirm.setChecked(self.config.get("confirm_transactions"))
@@ -112,8 +119,11 @@ class SettingsPage(QWidget):
 
     def _toggle_autostart(self, value: bool) -> None:
         launcher = Path(__file__).resolve().parent.parent.parent / "brim.sh"
-        exec_path = str(launcher) if launcher.exists() else f"{sys.executable} -m brim"
-        self.config.set_autostart(value, exec_path)
+        path = (
+            os.environ.get("APPIMAGE")
+            or (str(launcher) if launcher.exists() else (shutil.which("brim") or "/usr/bin/brim"))
+        )
+        self.config.set_autostart(value, path)
 
     def _build_updates(self) -> QGroupBox:
         box = QGroupBox("Package updates")
@@ -138,7 +148,7 @@ class SettingsPage(QWidget):
         form.addRow("Check again every", self.spin_interval)
         layout.addLayout(form)
 
-        self.chk_notify = QCheckBox("Show a tray notification when updates arrive")
+        self.chk_notify = QCheckBox("Show a notification when updates arrive")
         self.chk_notify.setChecked(self.config.get("notify_updates"))
         self.chk_notify.toggled.connect(lambda v: self.config.set("notify_updates", v))
         layout.addWidget(self.chk_notify)
@@ -149,8 +159,8 @@ class SettingsPage(QWidget):
         layout.addWidget(self.chk_auto)
 
         warn = QLabel(
-            "Automatic mode still raises a polkit prompt for anything touching RPM, "
-            "so it only runs unattended for Flatpak and AppImage."
+            "Background updates apply to user-managed sources. "
+            "Apply system package updates from the Updates view."
         )
         warn.setWordWrap(True)
         warn.setStyleSheet("opacity: 0.7;")
@@ -239,7 +249,7 @@ class SettingsPage(QWidget):
         form.addRow("Every", self.spin_self)
         layout.addLayout(form)
 
-        self.chk_self_notify = QCheckBox("Tell me in the tray when a new Brim is out")
+        self.chk_self_notify = QCheckBox("Notify me when a new Brim release is out")
         self.chk_self_notify.setChecked(self.config.get("self_update_notify"))
         self.chk_self_notify.toggled.connect(
             lambda v: self.config.set("self_update_notify", v)
@@ -287,7 +297,7 @@ class SettingsPage(QWidget):
             return
         self.btn_check.setEnabled(False)
         if not silent:
-            self.lbl_status.setText("Checking GitHub, then GitLab")
+            self.lbl_status.setText("Checking for a new release")
         self._check_thread = updater.UpdateCheck()
         self._check_thread.result.connect(
             lambda ok, release, msg: self._on_check(ok, release, msg, silent)

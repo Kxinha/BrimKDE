@@ -7,14 +7,13 @@ import signal
 import sys
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QStyleFactory, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from .backends.appimage import AppImageBackend
-from .backends.copr import CoprBackend
-from .backends.dnf import DnfBackend
 from .backends.flatpak import FlatpakBackend
 from .core.catalog import Catalog
 from .core.config import Config
+from .core.platform import distro_info
 from .core.launcher import repair as repair_launchers
 from .ui.main_window import MainWindow
 from .ui.threads import any_running, exit_now, stop_registered
@@ -22,31 +21,44 @@ from .ui.tray import Tray
 
 
 def build_catalog() -> Catalog:
-    dnf = DnfBackend()
-    copr = CoprBackend()
-
-    # COPR needs to know which of its projects are already wired into dnf so it
-    # can say so instead of offering to enable them twice.
-    def sync_copr_state() -> None:
+    backends = []
+    info = distro_info()
+    family = info.native
+    if family == "dnf":
         try:
-            copr.enabled_repo_ids = {s.key for s in dnf.sources() if s.enabled}
-        except Exception:
-            copr.enabled_repo_ids = set()
+            from .backends.dnf import DnfBackend
+        except ModuleNotFoundError as exc:
+            if exc.name != "libdnf5":
+                raise
+            print("brim: DNF support needs python3-libdnf5", file=sys.stderr)
+        else:
+            from .backends.copr import CoprBackend
 
-    catalog = Catalog([dnf, FlatpakBackend(), copr, AppImageBackend()])
-    catalog.sync_copr_state = sync_copr_state
-    return catalog
+            backends.extend([DnfBackend(), CoprBackend()])
+    elif family == "apt":
+        from .backends.apt import AptBackend
 
+        backends.append(AptBackend())
+        if info.community == "ppa":
+            from .backends.ppa import PpaBackend
 
-def apply_style(app: QApplication) -> None:
-    """Prefer Breeze so Brim matches the rest of Plasma out of the box."""
-    if "Breeze" in QStyleFactory.keys():
-        app.setStyle("Breeze")
+            backends.append(PpaBackend())
+        elif info.community == "extrepo":
+            from .backends.extrepo import ExtrepoBackend
+
+            backends.append(ExtrepoBackend())
+    elif family == "pacman":
+        from .backends.pacman import PacmanBackend
+        from .backends.aur import AurBackend
+
+        backends.extend([PacmanBackend(), AurBackend()])
+
+    return Catalog([*backends, FlatpakBackend(), AppImageBackend()])
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="brim", description="Unified package manager for Fedora"
+        prog="brim", description="Browse and manage software on Linux"
     )
     parser.add_argument(
         "--tray", action="store_true", help="start hidden in the system tray"
@@ -69,7 +81,6 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationDisplayName("Brim")
     app.setDesktopFileName("brim")
     app.setQuitOnLastWindowClosed(False)
-    apply_style(app)
 
     # A launcher left pointing at a deleted AppImage fails before Brim even
     # starts, so the one place that can fix it is the copy that did start.

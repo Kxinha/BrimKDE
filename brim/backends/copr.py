@@ -8,6 +8,7 @@ A result here is an offer to enable a repo and pull a package from it.
 from __future__ import annotations
 
 import json
+import shlex
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from .base import Backend, Package, Source, State
 
 API = "https://copr.fedorainfracloud.org/api_3"
-UA = {"User-Agent": "Brim/1.0 (Fedora package manager)"}
+UA = {"User-Agent": "Brim (Linux package manager)"}
 TIMEOUT = 12
 MAX_PROJECTS = 12
 
@@ -35,6 +36,10 @@ class CoprBackend(Backend):
 
     def __init__(self, enabled_repo_ids: set[str] | None = None) -> None:
         self.enabled_repo_ids = enabled_repo_ids or set()
+
+    @property
+    def available(self) -> bool:
+        return self.has("dnf5")
 
     def load(self) -> list[Package]:
         """Nothing up front. COPR is far too large to mirror locally."""
@@ -117,13 +122,13 @@ class CoprBackend(Backend):
         parts: list[str] = []
         projects = {f"{p.extra['owner']}/{p.extra['project']}" for p in pkgs}
         for proj in sorted(projects):
-            parts.append(f"dnf copr enable -y {proj}")
-        names = " ".join(sorted({p.extra["pkg"] for p in pkgs}))
-        parts.append(f"dnf install -y {names}")
+            parts.append(f"dnf5 copr enable -y {shlex.quote(proj)}")
+        names = " ".join(shlex.quote(name) for name in sorted({p.extra["pkg"] for p in pkgs}))
+        parts.append(f"dnf5 install -y {names}")
         return ["sh", "-c", " && ".join(parts)]
 
     def remove_cmd(self, pkgs: list[Package]) -> list[str]:
-        return ["dnf", "remove", "-y", *[p.extra["pkg"] for p in pkgs]]
+        return ["dnf5", "remove", "-y", *[p.extra["pkg"] for p in pkgs]]
 
     def upgrade_cmd(self, pkgs: list[Package]) -> list[str]:
-        return ["dnf", "upgrade", "-y", *[p.extra["pkg"] for p in pkgs]]
+        return ["dnf5", "upgrade", "-y", *[p.extra["pkg"] for p in pkgs]]

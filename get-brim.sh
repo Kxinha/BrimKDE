@@ -1,359 +1,189 @@
 #!/usr/bin/env bash
-#
-# Brim installer.
-#
-#   curl -fsSL https://raw.githubusercontent.com/gabrielmf1998/Brim-KDE-Fedora-Package/main/get-brim.sh | bash
-#
-# Prefer to read before you run? That is the right instinct:
-#
-#   curl -fsSLO https://raw.githubusercontent.com/gabrielmf1998/Brim-KDE-Fedora-Package/main/get-brim.sh
-#   less get-brim.sh && bash get-brim.sh
-#
-# Options:
-#   --method rpm|appimage    pick the install method instead of auto
-#   --version 1.2.3          install a specific release
-#   --uninstall              remove Brim
-#   --help
+# Standalone release installer, including when piped to bash.
 set -euo pipefail
 
-GITHUB_REPO="gabrielmf1998/Brim-KDE-Fedora-Package"
-RAW_BASE="https://raw.githubusercontent.com/gabrielmf1998/Brim-KDE-Fedora-Package/main"
-GITLAB_REPO="gabriel17166/brim"
-GITLAB_ID="$(printf '%s' "$GITLAB_REPO" | sed 's|/|%2F|')"
+repo=Kxinha/Brim-KDE-Fedora-Package
+method=auto
+version=
+uninstall=false
+die() { echo "Brim: $*" >&2; exit 1; }
 
-METHOD="auto"
-WANT_VERSION=""
-DO_UNINSTALL=0
-
-APPS_DIR="$HOME/Applications"
-BIN_DIR="$HOME/.local/bin"
-DESKTOP_DIR="$HOME/.local/share/applications"
-ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
-
-bold=""; dim=""; red=""; green=""; yellow=""; reset=""
-if [ -t 1 ]; then
-  bold="$(printf '\033[1m')"; dim="$(printf '\033[2m')"
-  red="$(printf '\033[31m')"; green="$(printf '\033[32m')"
-  yellow="$(printf '\033[33m')"; reset="$(printf '\033[0m')"
-fi
-
-say()  { printf '%s\n' "$*"; }
-step() { printf '%s==>%s %s\n' "$bold" "$reset" "$*"; }
-warn() { printf '%s warning %s %s\n' "$yellow" "$reset" "$*" >&2; }
-die()  { printf '%s error %s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
-ok()   { printf '%s  ok %s %s\n' "$green" "$reset" "$*"; }
-
-usage() {
-  sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'
-  exit 0
-}
-
-while [ $# -gt 0 ]; do
+while (($#)); do
   case "$1" in
-    --method)    METHOD="${2:-}"; shift 2 ;;
-    --version)   WANT_VERSION="${2:-}"; shift 2 ;;
-    --uninstall) DO_UNINSTALL=1; shift ;;
-    -h|--help)   usage ;;
-    *) die "Unknown option: $1. Try --help." ;;
+    --method|--version)
+      [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1"
+      if [[ $1 == --method ]]; then method=$2; else version=$2; fi
+      shift 2 ;;
+    --uninstall) uninstall=true; shift ;;
+    --help|-h) echo 'Usage: get-brim.sh [--method auto|rpm|deb|pacman|appimage] [--version TAG] [--uninstall]'; exit ;;
+    *) die "Unknown option: $1" ;;
   esac
 done
 
-need() { command -v "$1" >/dev/null 2>&1; }
-
-# A user level launcher shadows the system one, because XDG searches
-# ~/.local/share/applications first. Installing the RPM while an AppImage
-# entry is still lying around means the menu keeps pointing at the AppImage,
-# and if that file is gone the launcher just fails. Clear it either way.
-clear_user_launcher() {
-  local removed=0
-  if [ -f "$DESKTOP_DIR/brim.desktop" ]; then
-    rm -f "$DESKTOP_DIR/brim.desktop"
-    removed=1
-  fi
-  if [ -L "$BIN_DIR/brim" ] || [ -f "$BIN_DIR/brim" ]; then
-    rm -f "$BIN_DIR/brim"
-    removed=1
-  fi
-  rm -f "$ICON_DIR/brim.svg"
-  if [ "$removed" -eq 1 ]; then
-    need update-desktop-database && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
-    say "${dim}Removed the old user level launcher so the menu uses this install.${reset}"
-  fi
-}
-
-# Whatever the menu will run has to exist. A launcher pointing at a deleted
-# AppImage is the exact failure this check is here to catch.
-verify_launcher() {
-  local target="$1" entry="$2"
-  if [ ! -e "$target" ]; then
-    warn "Installed launcher points at $target, which is missing."
-    return 1
-  fi
-  if [ -n "$entry" ] && [ -f "$entry" ]; then
-    local exec_line
-    exec_line="$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "$entry" | head -1)"
-    if [ -n "$exec_line" ] && [ ! -e "$exec_line" ]; then
-      warn "Desktop entry $entry points at $exec_line, which is missing."
-      return 1
-    fi
-  fi
-  return 0
-}
-
-# Escalate the way that actually works here. Piping this script into bash
-# leaves no terminal for sudo to prompt on, so fall back to pkexec, which
-# asks graphically. Trying sudo blind would just fail with a confusing error.
-can_escalate() {
-  [ "$(id -u)" = "0" ] && return 0
-  { [ -t 0 ] || [ -t 1 ]; } && need sudo && return 0
-  need pkexec && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; } && return 0
-  need sudo && return 0
-  return 1
-}
+[[ $(uname -s) == Linux ]] || die 'Linux is required.'
+# os-release is supplied by the operating system.
+if [[ -r /etc/os-release ]]; then . /etc/os-release; else . /usr/lib/os-release; fi
+native=
+for family in "${ID:-}" ${ID_LIKE:-}; do
+  case "${family,,}" in
+    fedora|rhel|centos|rocky|almalinux|nobara|ultramarine) native=rpm; break ;;
+    debian|ubuntu|linuxmint|pop|elementary|zorin|kali) native=deb; break ;;
+    arch|archlinux|manjaro|endeavouros|cachyos|garuda|artix) native=pacman; break ;;
+  esac
+done
+if [[ -e /run/ostree-booted ]]; then native=; fi
+apps="$HOME/Applications"
+bin="$HOME/.local/bin"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+desktops="$data_dir/applications"
+icons="$data_dir/icons/hicolor/scalable/apps"
 
 as_root() {
-  if [ "$(id -u)" = "0" ]; then
+  if (( EUID == 0 )); then
     "$@"
-  elif { [ -t 0 ] || [ -t 1 ]; } && need sudo; then
-    say "You will be asked for your password."
-    sudo "$@"
-  elif need pkexec && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
-    say "An authentication window will open."
+  else
+    command -v pkexec >/dev/null || die 'Install pkexec (polkit) or run as root.'
     pkexec "$@"
-  elif need sudo; then
-    say "You will be asked for your password."
-    sudo "$@"
-  else
-    die "Need root to install the RPM, but neither sudo nor pkexec is usable.
-Try the AppImage instead:
-  curl -fsSL $RAW_BASE/get-brim.sh | bash -s -- --method appimage"
+  fi
+}
+clear_user_launcher() {
+  rm -f "$bin/brim" "$desktops/brim.desktop" "$icons/brim.svg"
+  if command -v update-desktop-database >/dev/null && [[ -d $desktops ]]; then
+    update-desktop-database "$desktops" || true
   fi
 }
 
-# ---------------------------------------------------------------- uninstall
-
-if [ "$DO_UNINSTALL" -eq 1 ]; then
-  step "Removing Brim"
-  if rpm -q brim >/dev/null 2>&1; then
-    as_root dnf remove -y brim
-  fi
-  rm -f "$APPS_DIR"/Brim-*.AppImage
-  rm -f "$BIN_DIR/brim" "$DESKTOP_DIR/brim.desktop" "$ICON_DIR/brim.svg"
-  rm -f "$HOME/.config/autostart/brim.desktop"
-  need update-desktop-database && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
-  ok "Brim removed. Settings in ~/.config/brim were kept."
-  exit 0
+if $uninstall; then
+  case "$native" in
+    rpm) if rpm -q brim >/dev/null 2>&1; then as_root dnf5 remove -y brim; fi ;;
+    deb) if [[ $(dpkg-query -W -f='${db:Status-Status}' brim 2>/dev/null || :) == installed ]]; then as_root apt-get remove -y brim; fi ;;
+    pacman) if pacman -Q brim >/dev/null 2>&1; then as_root pacman -R --noconfirm brim; fi ;;
+  esac
+  rm -f "$apps"/Brim-*.AppImage "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/brim.desktop"
+  clear_user_launcher
+  echo 'Brim removed. Settings were kept.'
+  exit
 fi
 
-# ------------------------------------------------------------ sanity checks
-
-step "Checking this system"
-
-[ "$(uname -s)" = "Linux" ] || die "Brim is Linux only."
-
-case "$(uname -m)" in
-  x86_64|aarch64) ;;
-  *) warn "Untested architecture $(uname -m). The RPM is noarch so it may still work." ;;
+[[ -n $native || $method == appimage ]] || die "Unsupported distribution: ${PRETTY_NAME:-$ID}"
+[[ $method == auto || $method == "$native" || $method == appimage ]] ||
+  die "Use --method $native or --method appimage on ${PRETTY_NAME:-$ID}."
+case "$native" in
+  rpm) manager=dnf5 ;;
+  deb) manager=apt-get ;;
+  pacman) manager=pacman ;;
+  *) manager= ;;
 esac
+[[ $method == appimage ]] || command -v "$manager" >/dev/null || die "Missing native package manager: $manager"
+[[ -x /usr/bin/python3 ]] || die 'Install the system Python 3 first.'
+command -v curl >/dev/null || die 'Install curl first.'
 
-if ! need dnf && ! need dnf5; then
-  die "No dnf found.
-
-Brim drives DNF5 directly through libdnf5. It is built for Fedora and other
-DNF5 based systems (Fedora, Nobara, Ultramarine, RHEL 10 and friends).
-It will not work on Debian, Ubuntu, Arch, openSUSE or anything non RPM."
-fi
-
-DISTRO="unknown"
-if [ -r /etc/os-release ]; then
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  DISTRO="${PRETTY_NAME:-${NAME:-unknown}}"
-fi
-ok "$DISTRO"
-
-need curl || die "curl is required. Install it with: sudo dnf install curl"
-
-# --------------------------------------------------------- find the release
-
-step "Finding the latest release"
-
-fetch() { curl -fsSL --retry 2 --connect-timeout 15 "$@" 2>/dev/null; }
-
-json_field() { # json_field <key>  reads stdin, no jq needed
-  python3 -c "
-import json,sys
-try: d=json.load(sys.stdin)
-except Exception: sys.exit(1)
-if isinstance(d,list): d = d[0] if d else {}
-v = d.get('$1','')
-print(v if isinstance(v,str) else '')
-" 2>/dev/null || true
-}
-
-asset_url() { # asset_url <suffix>  reads stdin
-  python3 -c "
-import json,sys
-try: d=json.load(sys.stdin)
-except Exception: sys.exit(1)
-out=''
-if isinstance(d,dict) and 'assets' in d and isinstance(d['assets'],list):
-    for a in d['assets']:
-        if a.get('name','').lower().endswith('$1'):
-            out=a.get('browser_download_url',''); break
-elif isinstance(d,list) and d:
-    for l in (d[0].get('assets',{}) or {}).get('links',[]) or []:
-        if l.get('name','').lower().endswith('$1'):
-            out=l.get('url',''); break
-print(out)
-" 2>/dev/null || true
-}
-
-RELEASE_JSON=""
-HOST=""
-if [ -n "$WANT_VERSION" ]; then
-  RELEASE_JSON="$(fetch "https://api.github.com/repos/$GITHUB_REPO/releases/tags/$WANT_VERSION" || true)"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+release_url="https://api.github.com/repos/$repo/releases"
+if [[ -n $version ]]; then
+  [[ $version =~ ^[a-zA-Z0-9._-]+$ ]] || die 'Invalid release tag.'
+  curl -fsSL --retry 2 "$release_url/tags/$version" -o "$stage/release.json" ||
+    curl -fsSL --retry 2 "$release_url/tags/v$version" -o "$stage/release.json" ||
+    die "Release $version unavailable on $repo."
 else
-  RELEASE_JSON="$(fetch "https://api.github.com/repos/$GITHUB_REPO/releases/latest" || true)"
-fi
-if [ -n "$RELEASE_JSON" ] && printf '%s' "$RELEASE_JSON" | grep -q '"tag_name"'; then
-  HOST="GitHub"
-else
-  RELEASE_JSON="$(fetch "https://gitlab.com/api/v4/projects/$GITLAB_ID/releases" || true)"
-  if [ -n "$RELEASE_JSON" ] && printf '%s' "$RELEASE_JSON" | grep -q '"tag_name"'; then
-    HOST="GitLab"
-  fi
+  curl -fsSL --retry 2 "$release_url/latest" -o "$stage/release.json" ||
+    die "No release available on $repo."
 fi
 
-[ -n "$HOST" ] || die "Could not reach GitHub or GitLab, or no release is published yet."
+can_auth=false
+if (( EUID == 0 )) || command -v pkexec >/dev/null; then can_auth=true; fi
+/usr/bin/python3 - "$stage/release.json" "$method" "$native" "$can_auth" > "$stage/asset" <<'PY'
+import json, platform, re, sys
+from fnmatch import fnmatchcase
 
-VERSION="$(printf '%s' "$RELEASE_JSON" | json_field tag_name)"
-RPM_URL="$(printf '%s' "$RELEASE_JSON" | asset_url .rpm)"
-APPIMAGE_URL="$(printf '%s' "$RELEASE_JSON" | asset_url .appimage)"
-ok "Brim ${VERSION:-unknown} on $HOST"
-
-# ------------------------------------------------------------ pick a method
-
-if [ "$METHOD" = "auto" ]; then
-  if [ -n "$RPM_URL" ] && can_escalate; then
-    METHOD="rpm"
-  elif [ -n "$APPIMAGE_URL" ]; then
-    METHOD="appimage"
-  elif [ -n "$RPM_URL" ]; then
-    METHOD="rpm"
-  else
-    die "That release has neither an RPM nor an AppImage attached."
-  fi
-fi
-
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
-# ------------------------------------------------------------------ install
-
-case "$METHOD" in
-  rpm)
-    [ -n "$RPM_URL" ] || die "That release has no RPM attached. Try --method appimage."
-    step "Installing the RPM"
-    say "${dim}$RPM_URL${reset}"
-    curl -fSL --progress-bar -o "$TMP/brim.rpm" "$RPM_URL"
-    # pkexec drops the caller's environment, so hand dnf an absolute path.
-    as_root dnf install -y "$TMP/brim.rpm"
-
-    clear_user_launcher
-    if ls "$APPS_DIR"/Brim-*.AppImage >/dev/null 2>&1; then
-      say ""
-      warn "An AppImage copy is still in $APPS_DIR."
-      say "The RPM is what runs now. Delete the AppImage if you do not want it:"
-      say "  rm $APPS_DIR/Brim-*.AppImage"
-    fi
-
-    verify_launcher /usr/bin/brim /usr/share/applications/brim.desktop \
-      || die "The install finished but the launcher is broken. Please report this."
-    ok "Installed. Run it with: brim"
-    ;;
-
+path, method, native, auth = sys.argv[1:]
+with open(path) as f:
+    release = json.load(f)
+patterns = {
+    "rpm": "brim-*.noarch.rpm", "deb": "brim_*_all.deb",
+    "pacman": "brim-*-any.pkg.tar.zst",
+    "appimage": f"Brim-*-{platform.machine()}.AppImage",
+}
+methods = ([native, "appimage"] if auth == "true" else ["appimage", native]) if method == "auto" else [method]
+for kind in methods:
+    if kind == "appimage" and native != "rpm":
+        version = re.match(r"^v?(\d+)\.(\d+)", release.get("tag_name", ""))
+        if not version or tuple(map(int, version.groups())) < (1, 1):
+            continue  # Earlier AppImages require Fedora's libdnf5.
+    for asset in release.get("assets", []):
+        name = asset.get("name", "")
+        if re.fullmatch(r"[a-zA-Z0-9._+-]+", name) and fnmatchcase(name, patterns[kind]):
+            print(kind, name, asset["browser_download_url"], sep="\n")
+            sys.exit(0)
+sys.exit(f"No matching {' or '.join(methods)} asset on release {release.get('tag_name', '')}.")
+PY
+mapfile -t asset < "$stage/asset"
+method=${asset[0]}
+name=${asset[1]}
+curl -fL --retry 2 "${asset[2]}" -o "$stage/$name"
+chmod 755 "$stage"
+chmod 644 "$stage/$name"
+apt_opts=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+case "$method" in
+  rpm) as_root dnf5 install -y "$stage/$name" ;;
+  deb) as_root apt-get install -y "${apt_opts[@]}" "$stage/$name" ;;
+  pacman) as_root pacman -U --noconfirm "$stage/$name" ;;
   appimage)
-    [ -n "$APPIMAGE_URL" ] || die "That release has no AppImage attached. Try --method rpm."
-    step "Checking what the AppImage needs"
-    MISSING=""
-    python3 -c 'import PySide6' 2>/dev/null || MISSING="$MISSING python3-pyside6"
-    python3 -c 'import libdnf5' 2>/dev/null || MISSING="$MISSING python3-libdnf5"
-    if [ -n "$MISSING" ]; then
-      warn "Missing:$MISSING"
-      say ""
-      say "The AppImage ships Brim itself but uses your system's libdnf5, because"
-      say "it has to be the same one your package manager uses."
-      say ""
-      if can_escalate; then
-        say "Installing them now."
-        # shellcheck disable=SC2086
-        as_root dnf install -y $MISSING || die "Could not install:$MISSING"
-      else
-        die "Install them first: sudo dnf install$MISSING"
-      fi
+    deps=()
+    if ! /usr/bin/python3 -c 'from PySide6 import QtWidgets' 2>/dev/null; then
+      case "$native" in
+        rpm) deps+=(python3-pyside6 qt6-qtsvg) ;;
+        deb) deps+=(python3-pyside6.qtwidgets qt6-svg-plugins) ;;
+        pacman) deps+=(pyside6 qt6-svg) ;;
+        *) die 'Install PySide6.QtWidgets for the system Python before using this AppImage.' ;;
+      esac
     fi
-    ok "Dependencies present"
-
-    step "Installing the AppImage"
-    say "${dim}$APPIMAGE_URL${reset}"
-    mkdir -p "$APPS_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
-
-    if rpm -q brim >/dev/null 2>&1; then
-      warn "Brim is also installed as an RPM."
-      say "Two copies will fight over the menu entry and over the brim command."
-      say "Remove the package first if you want only the AppImage:"
-      say "  sudo dnf remove brim"
-      say ""
+    if [[ $native == rpm ]] && ! /usr/bin/python3 -c 'import libdnf5' 2>/dev/null; then deps+=(python3-libdnf5); fi
+    if [[ $native == deb ]] && ! /usr/bin/python3 -c 'import apt' 2>/dev/null; then deps+=(python3-apt); fi
+    if (( ${#deps[@]} )); then
+      case "$native" in
+        rpm) as_root dnf5 install -y "${deps[@]}" ;;
+        deb) as_root apt-get install -y "${apt_opts[@]}" "${deps[@]}" ;;
+        pacman) as_root pacman -Syu --needed --noconfirm "${deps[@]}" ;;
+      esac
     fi
-
-    TARGET="$APPS_DIR/Brim-${VERSION#v}-x86_64.AppImage"
-    # Download first, then clear the old ones, so a failed download never
-    # leaves you with no Brim at all.
-    curl -fSL --progress-bar -o "$TARGET.part" "$APPIMAGE_URL"
-    for old_image in "$APPS_DIR"/Brim-*.AppImage; do
-      [ -e "$old_image" ] && [ "$old_image" != "$TARGET" ] && rm -f "$old_image"
-    done
-    mv -f "$TARGET.part" "$TARGET"
-    chmod +x "$TARGET"
-    ln -sf "$TARGET" "$BIN_DIR/brim"
-
-    curl -fsSL -o "$ICON_DIR/brim.svg" \
-      "$RAW_BASE/data/icons/brim.svg" \
-      2>/dev/null || true
-
-    cat > "$DESKTOP_DIR/brim.desktop" <<DESKTOP
-[Desktop Entry]
+    mkdir -p "$apps" "$bin" "$desktops" "$icons"
+    target="$apps/$name"
+    # Stage on the destination filesystem so replacement is atomic.
+    image_tmp=$(mktemp "$apps/.Brim.XXXXXX")
+    trap 'rm -rf "$stage"; rm -f "$image_tmp"' EXIT
+    install -m755 "$stage/$name" "$image_tmp"
+    mv -fT "$image_tmp" "$target"
+    ln -sfn "$target" "$bin/brim"
+    curl -fsSL "https://raw.githubusercontent.com/$repo/main/data/icons/brim.svg" \
+      -o "$stage/icon" && install -m644 "$stage/icon" "$icons/brim.svg" || true
+    /usr/bin/python3 - "$bin/brim" "$desktops/brim.desktop" <<'PY'
+from pathlib import Path
+import sys
+target = sys.argv[1].replace("%", "%%")
+for c in ('\\', '"', '`', '$'):
+    target = target.replace(c, '\\' + c)
+target = target.replace('\\', '\\\\')
+Path(sys.argv[2]).write_text(f"""[Desktop Entry]
 Type=Application
 Name=Brim
 GenericName=Package Manager
-Comment=Search, install and update from every Fedora source at once
-Exec=$TARGET %U
+Comment=Search, install and update native packages, Flatpaks and AppImages
+Exec="{target}"
 Icon=brim
 Terminal=false
-Categories=System;Settings;PackageManager;Qt;
-Keywords=package;dnf;rpm;flatpak;copr;appimage;install;update;software;
+Categories=System;PackageManager;Qt;
+Keywords=package;dnf;rpm;apt;deb;pacman;flatpak;copr;appimage;install;update;software;
 StartupNotify=true
 StartupWMClass=brim
-DESKTOP
-
-    need update-desktop-database && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
-
-    verify_launcher "$TARGET" "$DESKTOP_DIR/brim.desktop" \
-      || die "The install finished but the launcher is broken. Please report this."
-    ok "Installed to $TARGET"
-
-    case ":$PATH:" in
-      *":$BIN_DIR:"*) ok "Run it with: brim" ;;
-      *) warn "$BIN_DIR is not on your PATH."
-         say "Run it with: $TARGET"
-         say "Or add to your shell: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
-    esac
+""")
+PY
+    for old in "$apps"/Brim-*.AppImage; do
+      if [[ $old != "$target" && -f $old ]]; then rm -f "$old"; fi
+    done
+    if command -v update-desktop-database >/dev/null; then update-desktop-database "$desktops" || true; fi
     ;;
-
-  *) die "Unknown method: $METHOD. Use rpm or appimage." ;;
 esac
-
-say ""
-say "${bold}Brim ${VERSION} is ready.${reset}"
-say "Press F1 inside the app for the guide, including what COPR costs you."
+if [[ $method != appimage ]]; then clear_user_launcher; fi
+echo "Installed $name. Open Brim from your application menu."

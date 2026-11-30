@@ -1,6 +1,9 @@
-"""Manage every source in one place: dnf repos, COPR projects, Flatpak remotes."""
+"""Manage every source in one place: native repos, community sources, Flatpak remotes."""
 
 from __future__ import annotations
+
+import subprocess
+from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -24,11 +27,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..backends.apt import DPKG_NONINTERACTIVE
 from . import theme
 
 GROUP_NOTES = {
     "dnf": "Repositories dnf reads on this machine",
+    "apt": "Repositories configured under /etc/apt/",
+    "pacman": "Repositories configured in /etc/pacman.conf",
     "copr": "Community projects already enabled here. Search covers all of COPR.",
+    "aur": "Arch User Repository community PKGBUILDs, searched live via RPC v5",
+    "ppa": "Ubuntu Launchpad community PPAs, searched live via Launchpad API",
+    "extrepo": "Curated external APT repositories managed by Debian Extrepo",
     "flatpak": "Remotes flatpak reads, user and system",
     "appimage": "Community catalog, searched over the network",
 }
@@ -69,12 +78,78 @@ class AddCoprDialog(QDialog):
         self.field.setPlaceholderText("owner/project")
         layout.addWidget(self.field)
 
-        note = QLabel(
-            "COPR builds are community made and are not reviewed by Fedora."
-        )
+        note = QLabel("COPR builds are community made and are not reviewed by Fedora.")
         note.setWordWrap(True)
         note.setStyleSheet("opacity: 0.7;")
         layout.addWidget(note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def value(self) -> str:
+        return self.field.text().strip()
+
+
+class AddPpaDialog(QDialog):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add an Ubuntu Launchpad PPA")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+
+        intro = QLabel(
+            "Add a Launchpad PPA to APT and refresh your package indexes.<br><br>"
+            "Enter it as <b>ppa:owner/name</b> or <b>owner/name</b>, for example "
+            "<code>ppa:obsproject/obs-studio</code>."
+        )
+        intro.setWordWrap(True)
+        intro.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(intro)
+
+        self.field = QLineEdit()
+        self.field.setPlaceholderText("ppa:owner/name")
+        layout.addWidget(self.field)
+
+        note = QLabel("PPAs are maintained by community users outside official Ubuntu archives.")
+        note.setWordWrap(True)
+        note.setStyleSheet("opacity: 0.7;")
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def value(self) -> str:
+        return self.field.text().strip()
+
+
+class AddExtrepoDialog(QDialog):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Enable a Debian Extrepo repository")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+
+        intro = QLabel(
+            "<b>Tip:</b> You can also search all 300+ curated external repositories "
+            "directly from the Browse page using the <b>Extrepo</b> chip.<br><br>"
+            "Enter a repository name such as <code>brave_release</code>, "
+            "<code>vscodium</code>, <code>librewolf</code> or <code>docker</code>."
+        )
+        intro.setWordWrap(True)
+        intro.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(intro)
+
+        self.field = QLineEdit()
+        self.field.setPlaceholderText("brave_release")
+        layout.addWidget(self.field)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -136,40 +211,52 @@ class SourcesPage(QWidget):
         super().__init__(parent)
         self.catalog = catalog
         self.config = config
+        self._community_id: str | None = next(
+            (cid for cid in ("copr", "aur", "ppa", "extrepo") if cid in self.catalog.backends),
+            None,
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
         header = QLabel(
-            "Everything Brim can pull from. Toggle a row to enable or disable it.<br>"
+            "Everything Brim can pull from. Official repositories and community sources for your "
+            "distribution appear here.<br>"
             "<span style='opacity:0.75;'>Searching is controlled by the source "
-            "chips on the Browse page. This page is about which repositories "
-            "those searches reach.</span>"
+            "chips on the Browse page. This page manages repositories and maintenance actions.</span>"
         )
         header.setTextFormat(Qt.TextFormat.RichText)
         header.setWordWrap(True)
         header.setStyleSheet("opacity: 0.9;")
         root.addWidget(header)
 
-        panel = QFrame()
-        panel.setFrameShape(QFrame.Shape.StyledPanel)
-        panel_box = QVBoxLayout(panel)
-        panel_box.setContentsMargins(12, 10, 12, 10)
-        panel_box.setSpacing(8)
+        if self._community_id is not None:
+            panel = QFrame()
+            panel.setFrameShape(QFrame.Shape.StyledPanel)
+            panel_box = QVBoxLayout(panel)
+            panel_box.setContentsMargins(12, 10, 12, 10)
+            panel_box.setSpacing(8)
 
-        self.copr_note = QLabel("")
-        self.copr_note.setTextFormat(Qt.TextFormat.RichText)
-        self.copr_note.setWordWrap(True)
-        panel_box.addWidget(self.copr_note)
+            self.community_note = QLabel("")
+            self.community_note.setTextFormat(Qt.TextFormat.RichText)
+            self.community_note.setWordWrap(True)
+            panel_box.addWidget(self.community_note)
 
-        # The switch people come to this page looking for.
-        self.chk_copr = QCheckBox("Search all of COPR")
-        self.chk_copr.setIcon(theme.source_icon("copr"))
-        self.chk_copr.setChecked(self.config.backend_enabled("copr"))
-        self.chk_copr.toggled.connect(self._toggle_copr)
-        panel_box.addWidget(self.chk_copr)
-        root.addWidget(panel)
+            titles = {
+                "copr": "Search all of COPR",
+                "aur": "Search the Arch User Repository (AUR)",
+                "ppa": "Search Ubuntu Launchpad PPAs",
+                "extrepo": "Search Debian Extrepo external repositories",
+            }
+            self.chk_community = QCheckBox(titles[self._community_id])
+            self.chk_community.setIcon(theme.source_icon(self._community_id))
+            self.chk_community.setChecked(self.config.backend_enabled(self._community_id))
+            self.chk_community.toggled.connect(self._toggle_community)
+            panel_box.addWidget(self.chk_community)
+            if self._community_id == "copr":
+                self.chk_copr = self.chk_community
+            root.addWidget(panel)
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(3)
@@ -204,69 +291,181 @@ class SourcesPage(QWidget):
         root.addLayout(row)
 
     def _build_quick_add(self) -> QWidget:
-        box = QGroupBox("Quick add")
+        box = QGroupBox("Source actions & maintenance")
         layout = QHBoxLayout(box)
-        layout.setSpacing(8)
 
-        btn_copr = QPushButton("Add a COPR project")
-        btn_copr.setIcon(theme.icon("applications-development"))
-        btn_copr.setToolTip(
-            "Optional. Brim already searches all of COPR and enables a project "
-            "for you when you install from it. Use this to add one up front."
-        )
-        btn_copr.clicked.connect(self._add_copr)
-
-        btn_remote = QPushButton("Add a Flatpak remote")
-        btn_remote.setIcon(theme.icon("flatpak"))
-        btn_remote.clicked.connect(self._add_remote)
-
-        btn_fusion = QPushButton("Install RPM Fusion")
-        btn_fusion.setIcon(theme.icon("package-x-generic"))
-        btn_fusion.setToolTip("Adds the free and nonfree RPM Fusion repositories")
-        btn_fusion.clicked.connect(self._add_rpmfusion)
-
-        for btn in (btn_copr, btn_remote, btn_fusion):
+        def button(label, icon, handler):
+            btn = QPushButton(label)
+            btn.setIcon(theme.icon(icon))
             btn.setMinimumHeight(32)
+            btn.clicked.connect(handler)
             layout.addWidget(btn)
+            return btn
+
+        backends = self.catalog.backends
+        if "copr" in backends:
+            button("Add a COPR project", "applications-development", self._add_copr)
+            if Path("/etc/fedora-release").exists():
+                button("Install RPM Fusion", "package-x-generic", self._add_rpmfusion)
+            button("Autoremove unused", "edit-clear", self._autoremove_dnf)
+        if "apt" in backends:
+            refresh = button("Refresh APT indexes", "view-refresh", self._refresh_apt)
+            refresh.setEnabled(backends["apt"].available)
+            if "ppa" in backends:
+                button("Add a PPA", "applications-development", self._add_ppa)
+            if "extrepo" in backends:
+                button("Enable Extrepo repo", "applications-development", self._add_extrepo)
+            auto_apt = button("Autoremove unused", "edit-clear", self._autoremove_apt)
+            auto_apt.setEnabled(backends["apt"].available)
+        if "pacman" in backends:
+            upgrade = button("Update Arch system", "system-software-update", self._update_arch)
+            upgrade.setEnabled(backends["pacman"].available)
+            orphans = button("Clean unused orphans", "edit-clear", self._clean_arch_orphans)
+            orphans.setEnabled(backends["pacman"].available)
+        remote = button("Add a Flatpak remote", "flatpak", self._add_remote)
+        remote.setEnabled(backends["flatpak"].available)
         layout.addStretch(1)
         return box
 
-    def _toggle_copr(self, value: bool) -> None:
-        self.config.set_backend_enabled("copr", value)
-        self._refresh_copr_note()
+    def _refresh_apt(self) -> None:
+        self.run_command.emit(["apt-get", "update"], True, "Refreshing APT indexes")
+
+    def _autoremove_apt(self) -> None:
+        confirm = QMessageBox.question(
+            self,
+            "Autoremove unused APT packages",
+            "Run apt-get autoremove to remove packages that were installed as dependencies "
+            "and are no longer needed?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            self.run_command.emit(
+                ["apt-get", "-y", *DPKG_NONINTERACTIVE, "autoremove"],
+                True,
+                "Removing unused APT packages",
+            )
+
+    def _autoremove_dnf(self) -> None:
+        confirm = QMessageBox.question(
+            self,
+            "Autoremove unused DNF packages",
+            "Run dnf5 autoremove to remove packages that are no longer needed by anything installed?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            self.run_command.emit(["dnf5", "autoremove", "-y"], True, "Removing unused DNF packages")
+
+    def _update_arch(self) -> None:
+        confirm = QMessageBox.question(
+            self, "Update Arch system",
+            "Pacman will refresh its databases and upgrade every out-of-date system "
+            "package (pacman -Syu). Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            cmd = self.catalog.backends["pacman"].upgrade_cmd([])
+            self.run_command.emit(cmd, True, "Upgrading the Arch system")
+
+    def _clean_arch_orphans(self) -> None:
+        try:
+            proc = subprocess.run(
+                ["pacman", "--color", "never", "-Qdtq"],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
+            )
+            orphans = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        except (OSError, subprocess.SubprocessError):
+            orphans = []
+        if not orphans:
+            QMessageBox.information(
+                self, "Clean unused orphans", "No unused orphan packages were found."
+            )
+            return
+        preview = ", ".join(orphans[:15])
+        if len(orphans) > 15:
+            preview += f", and {len(orphans) - 15} more"
+        confirm = QMessageBox.question(
+            self,
+            "Clean unused orphans",
+            f"Remove {len(orphans)} unused orphan package(s)?\n\n{preview}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            self.run_command.emit(
+                ["pacman", "-Rns", "--noconfirm", "--", *orphans],
+                True,
+                "Removing unused Arch orphan packages",
+            )
+
+    def _toggle_community(self, value: bool) -> None:
+        if self._community_id is None:
+            return
+        self.config.set_backend_enabled(self._community_id, value)
+        self._refresh_community_note()
         self.backends_changed.emit()
 
     def _refresh_copr_note(self) -> None:
-        """Say plainly how COPR works here, because the name misleads people."""
-        on = self.config.backend_enabled("copr")
-        colour = theme.source_color("copr").name()
+        self._refresh_community_note()
+
+    def _refresh_community_note(self) -> None:
+        cid = self._community_id
+        if cid is None:
+            return
+        on = self.config.backend_enabled(cid)
+        colour = theme.source_color(cid).name()
+        label = theme.SOURCE_LABELS.get(cid, cid)
         state = (
-            f"<span style='color:{colour};font-weight:600;'>COPR search is on</span>"
+            f"<span style='color:{colour};font-weight:600;'>{label} search is on</span>"
             if on
-            else "<span style='opacity:0.7;'>COPR search is off</span>"
+            else f"<span style='opacity:0.7;'>{label} search is off</span>"
         )
-        self.copr_note.setText(
-            f"{state}. There is no single COPR repository to switch on. "
-            "Brim searches <b>every public COPR project</b> straight from the "
-            "build service, and when you install something it enables that one "
-            "project for you first.<br>"
-            "<span style='opacity:0.75;'>Turn the whole thing on or off with the "
-            "COPR chip on the Browse page. The projects listed below are the ones "
-            "already wired into dnf on this machine. Press F1 for what COPR costs "
-            "you.</span>"
-        )
+        if cid == "copr":
+            body = (
+                f"{state}. Brim searches <b>every public COPR project</b> straight from Fedora's "
+                "build service, and installing enables that project automatically.<br>"
+                "<span style='opacity:0.75;'>COPR builds are community maintained and unreviewed by "
+                "Fedora. Press F1 for the full breakdown.</span>"
+            )
+        elif cid == "aur":
+            aur = self.catalog.backends.get("aur")
+            builder = aur.helper_label() if aur and hasattr(aur, "helper_label") else "makepkg"
+            body = (
+                f"{state}. Brim searches the <b>Arch User Repository (AUR)</b> live, showing votes, "
+                f"maintainer and a direct link to each PKGBUILD. Active builder: <code>{builder}</code>.<br>"
+                "<span style='opacity:0.75;'>AUR scripts are community maintained and unreviewed by "
+                "Arch Linux. Inspect the PKGBUILD before building. Press F1 for details.</span>"
+            )
+        elif cid == "ppa":
+            body = (
+                f"{state}. Brim searches public <b>Ubuntu Launchpad PPAs</b> (or enter "
+                "<code>ppa:owner/name</code> directly in Browse) and configures APT automatically.<br>"
+                "<span style='opacity:0.75;'>PPAs are maintained outside official Ubuntu archives. "
+                "Check the maintainer on Launchpad before adding one. Press F1 for details.</span>"
+            )
+        else:
+            body = (
+                f"{state}. Brim searches <b>Debian Extrepo's curated catalog</b> of 300+ third-party "
+                "APT repositories with GPG key verification (Brave, VSCodium, Docker, LibreWolf and more).<br>"
+                "<span style='opacity:0.75;'>Enabling an entry adds the signed repository and refreshes "
+                "APT so its packages appear in Browse. Press F1 for details.</span>"
+            )
+        self.community_note.setText(body)
 
     def reload(self) -> None:
-        self.chk_copr.blockSignals(True)
-        self.chk_copr.setChecked(self.config.backend_enabled("copr"))
-        self.chk_copr.blockSignals(False)
-        self._refresh_copr_note()
+        if self._community_id is not None:
+            self.chk_community.blockSignals(True)
+            self.chk_community.setChecked(self.config.backend_enabled(self._community_id))
+            self.chk_community.blockSignals(False)
+            self._refresh_community_note()
         self.tree.blockSignals(True)
         self.tree.clear()
 
-        # This page configures repositories, so it lists every backend that
-        # exists on the machine. Whether a source is searched is a separate
-        # choice, made with the chips, and is shown per group below.
         available = {
             bid for bid, b in self.catalog.backends.items() if b.available
         }
@@ -274,12 +473,10 @@ class SourcesPage(QWidget):
 
         grouped: dict[str, list] = {}
         for src in sources:
-            # COPR projects arrive as dnf repos, but nobody thinks of them
-            # that way. Show them under COPR where people look for them.
             bucket = "copr" if src.key.lower().startswith("copr:") else src.backend
             grouped.setdefault(bucket, []).append(src)
 
-        order = ["dnf", "copr", "flatpak", "appimage"]
+        order = ["dnf", "apt", "pacman", "copr", "aur", "ppa", "extrepo", "flatpak", "appimage"]
         for backend_id in sorted(grouped, key=lambda b: order.index(b) if b in order else 99):
             items = grouped[backend_id]
             backend = self.catalog.backends.get(backend_id)
@@ -305,15 +502,15 @@ class SourcesPage(QWidget):
                 child = QTreeWidgetItem(
                     [src.key, "Enabled" if src.enabled else "Disabled", src.description]
                 )
-                child.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
-                )
-                child.setCheckState(
-                    0,
-                    Qt.CheckState.Checked if src.enabled else Qt.CheckState.Unchecked,
-                )
+                flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                if src.toggleable:
+                    flags |= Qt.ItemFlag.ItemIsUserCheckable
+                child.setFlags(flags)
+                if src.toggleable:
+                    child.setCheckState(
+                        0,
+                        Qt.CheckState.Checked if src.enabled else Qt.CheckState.Unchecked,
+                    )
                 child.setForeground(1, theme.state_color("installed" if src.enabled else ""))
                 child.setToolTip(0, src.url or src.key)
                 child.setData(0, Qt.ItemDataRole.UserRole, src)
@@ -326,7 +523,7 @@ class SourcesPage(QWidget):
         if column != 0:
             return
         src = item.data(0, Qt.ItemDataRole.UserRole)
-        if src is None:
+        if src is None or not src.toggleable:
             return
         wanted = item.checkState(0) == Qt.CheckState.Checked
         if wanted == src.enabled:
@@ -353,8 +550,7 @@ class SourcesPage(QWidget):
             QMessageBox.information(
                 self,
                 "Remove source",
-                f"{src.key} is provided by a package and cannot be removed here.\n"
-                "Disable it instead, or remove the package that ships it.",
+                f"{src.key} is managed by system configuration and cannot be removed here.",
             )
             return
         confirm = QMessageBox.question(
@@ -377,9 +573,28 @@ class SourcesPage(QWidget):
             QMessageBox.warning(self, "COPR", "Use the owner/project form.")
             return
         backend = self.catalog.backends.get("dnf")
-        self.run_command.emit(
-            backend.enable_copr(value), True, f"Enabling COPR {value}"
-        )
+        self.run_command.emit(backend.enable_copr(value), True, f"Enabling COPR {value}")
+
+    def _add_ppa(self) -> None:
+        dialog = AddPpaDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        value = dialog.value()
+        if "/" not in value:
+            QMessageBox.warning(self, "PPA", "Use the ppa:owner/name or owner/name form.")
+            return
+        backend = self.catalog.backends.get("ppa")
+        self.run_command.emit(backend.enable_ppa_cmd(value), True, f"Adding PPA {value}")
+
+    def _add_extrepo(self) -> None:
+        dialog = AddExtrepoDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        value = dialog.value()
+        if not value:
+            return
+        backend = self.catalog.backends.get("extrepo")
+        self.run_command.emit(backend.enable_repo_cmd(value), True, f"Enabling Extrepo {value}")
 
     def _add_remote(self) -> None:
         dialog = AddRemoteDialog(self)
@@ -390,9 +605,7 @@ class SourcesPage(QWidget):
             QMessageBox.warning(self, "Flatpak remote", "Name and URL are both required.")
             return
         backend = self.catalog.backends.get("flatpak")
-        self.run_command.emit(
-            backend.add_remote_cmd(name, url), False, f"Adding remote {name}"
-        )
+        self.run_command.emit(backend.add_remote_cmd(name, url), False, f"Adding remote {name}")
 
     def _add_rpmfusion(self) -> None:
         confirm = QMessageBox.question(
@@ -405,7 +618,7 @@ class SourcesPage(QWidget):
         if confirm != QMessageBox.StandardButton.Yes:
             return
         self.run_command.emit(
-            ["sh", "-c", f"dnf install -y {RPMFUSION}"],
+            ["sh", "-c", f"dnf5 install -y {RPMFUSION}"],
             True,
             "Installing RPM Fusion",
         )

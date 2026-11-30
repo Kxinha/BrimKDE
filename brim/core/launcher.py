@@ -15,13 +15,25 @@ the target does not exist. A working entry is never touched.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
 
-USER_DESKTOP = Path.home() / ".local/share/applications/brim.desktop"
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+USER_DESKTOP = DATA_HOME / "applications/brim.desktop"
 USER_BIN = Path.home() / ".local/bin/brim"
-AUTOSTART = Path.home() / ".config/autostart/brim.desktop"
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+AUTOSTART = CONFIG_HOME / "autostart/brim.desktop"
+
+
+def desktop_exec_path(exec_path: str) -> str:
+    """Escape a path within a double-quoted desktop Exec argument."""
+    quoted_path = "".join(
+        "\\" + char if char in '\\\"$\x60' else char
+        for char in exec_path
+    ).replace("%", "%%")
+    return quoted_path.replace("\\", "\\\\").replace("\n", "\\n")
 
 
 def _exec_target(entry: Path) -> Path | None:
@@ -31,10 +43,10 @@ def _exec_target(entry: Path) -> Path | None:
             if line.startswith("Exec="):
                 command = line[5:].strip()
                 # Drop the field codes desktop entries carry: %U, %f, and so on.
-                parts = [p for p in command.split() if not p.startswith("%")]
+                parts = shlex.split(command.replace(r"\\", "\\"))
                 if parts:
-                    return Path(parts[0])
-    except OSError:
+                    return Path(parts[0].replace("%%", "%").replace(r"\$", "$").replace(r"\`", "`"))
+    except (ValueError, OSError):
         return None
     return None
 

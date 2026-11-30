@@ -1,19 +1,12 @@
-"""Single source of truth for the version.
+"""Version and release repository shared by the builders and updater."""
 
-The RPM spec, the AppImage build and the update checker all read this.
-"""
-
-__version__ = "1.0.6"
+__version__ = "1.1.0"
 
 APP_ID = "io.github.gabrielmf1998.brim"
 APP_NAME = "Brim"
 
-# Where releases are published. Either host can serve an update.
-GITHUB_REPO = "gabrielmf1998/Brim-KDE-Fedora-Package"
-GITLAB_REPO = "gabriel17166/brim"
-
+GITHUB_REPO = "Kxinha/Brim-KDE-Fedora-Package"
 GITHUB_API = "https://api.github.com"
-GITLAB_API = "https://gitlab.com/api/v4"
 
 
 def version_tuple(text: str) -> tuple:

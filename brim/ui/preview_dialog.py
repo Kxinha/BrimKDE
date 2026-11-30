@@ -7,6 +7,10 @@ the dependencies" is visible instead of assumed.
 
 from __future__ import annotations
 
+import os
+import shlex
+from html import escape
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -22,6 +26,10 @@ from PySide6.QtWidgets import (
 from ..backends.base import Package, Preview
 from . import theme
 from .threads import Worker, stop_thread
+
+
+def full_system_upgrade(action: str, packages: list[Package]) -> bool:
+    return action in ("install", "upgrade") and any(p.source == "pacman" for p in packages)
 
 
 class PreviewLoader(Worker):
@@ -80,6 +88,8 @@ class PreviewDialog(QDialog):
 
         bottom = QHBoxLayout()
         self.chk_skip = QCheckBox("Do not ask again")
+        arch_upgrade = full_system_upgrade(action, packages)
+        self.chk_skip.setHidden(arch_upgrade)
         self.chk_skip.setToolTip(
             "Transactions will run straight away. You can turn this back on in Settings."
         )
@@ -89,7 +99,9 @@ class PreviewDialog(QDialog):
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText(action.title())
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
+            "Upgrade entire system" if arch_upgrade else action.title()
+        )
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         bottom.addWidget(self.buttons)
@@ -116,16 +128,25 @@ class PreviewDialog(QDialog):
         return f"{self.action.title()} {names}"
 
     def _start(self) -> None:
-        # Only the dnf backend can resolve ahead of time; the rest say so.
-        dnf_pkgs = [p for p in self.packages if p.source in ("dnf",)]
-        backend = self.catalog.backends.get("dnf")
-        if not dnf_pkgs or backend is None:
+        if full_system_upgrade(self.action, self.packages):
             self.bar.hide()
-            self.subtitle.setText(self._other_sources_note())
+            self.subtitle.setText(
+                "Pacman will refresh its databases and upgrade every out-of-date system package "
+                "(pacman -Syu), including packages outside this selection."
+            )
             return
-        self._loader = PreviewLoader(backend, self.action, dnf_pkgs)
-        self._loader.done.connect(self._on_preview)
-        self._loader.start()
+        for source_id in ("dnf", "apt", "pacman"):
+            native_pkgs = [p for p in self.packages if p.source == source_id]
+            backend = self.catalog.backends.get(source_id)
+            if native_pkgs and backend is not None:
+                if source_id == "pacman" and self.action != "remove":
+                    continue
+                self._loader = PreviewLoader(backend, self.action, native_pkgs)
+                self._loader.done.connect(self._on_preview)
+                self._loader.start()
+                return
+        self.bar.hide()
+        self.subtitle.setText(self._other_sources_note())
 
     def _other_sources_note(self) -> str:
         kinds = sorted({theme.SOURCE_LABELS.get(p.source, p.source) for p in self.packages})
@@ -164,6 +185,48 @@ class PreviewDialog(QDialog):
 
         self.body.setHtml(self._static_html() + self._preview_html(preview))
 
+    def _commands_html(self) -> str:
+        """Spell out the exact CLI command(s) Brim will run, so nothing is a black box."""
+        groups: dict[str, list[Package]] = {}
+        for pkg in self.packages:
+            groups.setdefault(pkg.source, []).append(pkg)
+
+        lines: list[str] = []
+        for source, pkgs in groups.items():
+            if source == "appimage":
+                verb = "Remove from ~/Applications" if self.action == "remove" else "Download to ~/Applications and create launcher"
+                lines.append(f"{verb}: {', '.join(p.name for p in pkgs)}")
+                continue
+            backend = self.catalog.backends.get(source)
+            if backend is None:
+                continue
+            try:
+                if self.action == "install":
+                    cmd = backend.install_cmd(pkgs)
+                elif self.action == "remove":
+                    cmd = backend.remove_cmd(pkgs)
+                else:
+                    cmd = backend.upgrade_cmd(pkgs)
+            except NotImplementedError:
+                continue
+            needs_root = backend.needs_root or (source == "aur" and self.action == "remove")
+            if needs_root and os.geteuid() != 0:
+                cmd = ["pkexec", *cmd]
+            if source == "aur" and self.action != "remove" and getattr(backend, "helper", lambda: None)() == "makepkg":
+                names = " ".join(shlex.quote(p.key) for p in pkgs)
+                lines.append(f"git clone AUR repo && makepkg -si --noconfirm (PACMAN_AUTH=pkexec)  # {names}")
+            else:
+                lines.append(" ".join(shlex.quote(arg) for arg in cmd))
+
+        if not lines:
+            return ""
+        joined = "<br>".join(escape(line) for line in lines)
+        return (
+            "<p style='margin-top:14px;opacity:0.7;'><b>Command that will run</b></p>"
+            f"<p style='margin:3px 0 0 0;padding:8px 10px;background:rgba(127,127,127,0.12);"
+            f"border-radius:6px;font-family:monospace;font-size:small;'>{joined}</p>"
+        )
+
     def _static_html(self) -> str:
         rows = []
         for pkg in self.packages:
@@ -171,31 +234,69 @@ class PreviewDialog(QDialog):
             label = theme.SOURCE_LABELS.get(pkg.source, pkg.source)
             version = pkg.version_diff
             rows.append(
-                f"<tr><td style='padding:3px 14px 3px 0;'><b>{pkg.name}</b></td>"
-                f"<td style='padding:3px 14px 3px 0;opacity:0.8;'>{version}</td>"
-                f"<td style='padding:3px 0;color:{colour};'>{label}</td></tr>"
+                f"<tr><td style='padding:3px 14px 3px 0;'><b>{escape(pkg.name)}</b></td>"
+                f"<td style='padding:3px 14px 3px 0;opacity:0.8;'>{escape(version)}</td>"
+                f"<td style='padding:3px 0;color:{colour};'>{escape(label)}</td></tr>"
             )
         html = (
             "<p style='opacity:0.7;margin:0 0 4px 0;'><b>You asked for</b></p>"
             f"<table style='border-collapse:collapse;'>{''.join(rows)}</table>"
         )
 
+        warn = theme.state_color("upgradable").name()
         coprs = sorted({p.origin for p in self.packages if p.source == "copr"})
         if coprs and self.action == "install":
-            warn = theme.state_color("upgradable").name()
             html += (
                 f"<p style='margin-top:14px;color:{warn};'><b>This enables a "
-                f"community repository: {', '.join(coprs)}</b></p>"
+                f"community COPR repository: {escape(', '.join(coprs))}</b></p>"
                 "<p style='margin:2px 0 0 0;opacity:0.8;'>COPR builds are not "
                 "reviewed by Fedora. Nobody audits the code or the packaging, and "
                 "security updates arrive only if the owner keeps maintaining it. "
                 "Press F1 for the full picture.</p>"
             )
+
+        aurs = [p for p in self.packages if p.source == "aur"]
+        if aurs and self.action in ("install", "upgrade"):
+            links = " &middot; ".join(
+                f"<a href='{escape(p.extra['pkgbuild_url'])}'>{escape(p.name)} PKGBUILD</a>"
+                for p in aurs[:4]
+                if p.extra.get("pkgbuild_url")
+            )
+            html += (
+                f"<p style='margin-top:14px;color:{warn};'><b>This builds a community AUR package</b></p>"
+                "<p style='margin:2px 0 0 0;opacity:0.8;'>AUR PKGBUILDs are maintained by community "
+                "users and are not reviewed by Arch Linux. Inspect the PKGBUILD before building"
+                + (f": {links}" if links else ".")
+                + "</p>"
+            )
+
+        ppas = sorted({p.origin for p in self.packages if p.source == "ppa"})
+        if ppas and self.action == "install":
+            html += (
+                f"<p style='margin-top:14px;color:{warn};'><b>This adds a community Ubuntu PPA: "
+                f"{escape(', '.join(ppas))}</b></p>"
+                "<p style='margin:2px 0 0 0;opacity:0.8;'>Launchpad PPAs are maintained outside "
+                "official Ubuntu archives. Packages run with root privileges during installation. "
+                "Press F1 for details.</p>"
+            )
+
+        extrepos = [p for p in self.packages if p.source == "extrepo"]
+        if extrepos and self.action == "install":
+            names = ", ".join(p.name for p in extrepos)
+            html += (
+                f"<p style='margin-top:14px;color:{warn};'><b>This enables Debian Extrepo "
+                f"third-party repository: {escape(names)}</b></p>"
+                "<p style='margin:2px 0 0 0;opacity:0.8;'>Extrepo installs the vendor's verified "
+                "signing key and refreshes APT so you can install and update packages from it.</p>"
+            )
+
         if any(p.source == "appimage" for p in self.packages) and self.action == "install":
             html += (
                 "<p style='margin-top:14px;opacity:0.8;'>AppImages come straight "
                 "from upstream with no distribution in between and no sandbox.</p>"
             )
+
+        html += self._commands_html()
         return html
 
     def _preview_html(self, preview: Preview) -> str:

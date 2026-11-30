@@ -2,11 +2,11 @@
 Type=Application
 Name=Brim
 GenericName=Package Manager
-Comment=Search, install and update from every Fedora source at once
-Exec=BRIM_EXEC %U
+Comment=Search, install and update native packages, Flatpaks and AppImages
+Exec=BRIM_EXEC
 Icon=brim
 Terminal=false
-Categories=System;Settings;PackageManager;Qt;
-Keywords=package;dnf;rpm;flatpak;copr;appimage;install;update;software;
+Categories=System;PackageManager;Qt;
+Keywords=package;dnf;rpm;apt;deb;pacman;flatpak;copr;appimage;install;update;software;
 StartupNotify=true
 StartupWMClass=brim

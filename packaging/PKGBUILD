@@ -1,0 +1,24 @@
+pkgname=brim
+pkgver=1.1.0
+pkgrel=1
+pkgdesc='Graphical package manager for Linux desktops'
+arch=('any')
+url='https://github.com/Kxinha/Brim-KDE-Fedora-Package'
+license=('GPL-3.0-or-later')
+depends=('python>=3.10' 'pyside6' 'qt6-svg' 'qt6-wayland' 'pacman' 'polkit' 'hicolor-icon-theme')
+optdepends=(
+    'flatpak: Flatpak applications'
+    'git: build AUR packages natively via makepkg'
+    'base-devel: build AUR packages natively via makepkg'
+    'breeze-icons: KDE Plasma icons'
+    'adwaita-icon-theme: GNOME icons'
+    'xdg-desktop-portal: native desktop theme and notifications'
+)
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    ./packaging/stage.sh "$pkgdir"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/brim/LICENSE"
+}
