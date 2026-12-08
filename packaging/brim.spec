@@ -2,7 +2,7 @@
 %global appdir  %{_prefix}/lib/%{appname}
 
 Name:           brim
-Version:        1.2.0
+Version:        1.2.1
 Release:        1%{?dist}
 Summary:        Graphical package manager for Linux desktops
 
@@ -52,6 +52,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{appname}.desktop
 %{_datadir}/icons/hicolor/scalable/apps/%{appname}.svg
 
 %changelog
+* Tue Dec 08 2026 Kxinha <kxinha@users.noreply.github.com> - 1.2.1-1
+- Fix SIGSEGV crash (use-after-free in QTreeWidgetItem::setData) when toggling
+  a repository checkbox on the Sources page (reported on Nobara / Fedora 44)
+- Protect libdnf5 Base access with an RLock and read repository state fresh on
+  the Sources page so toggled repos update immediately without thread races
+
 * Tue Dec 08 2026 Kxinha <kxinha@users.noreply.github.com> - 1.2.0-1
 - Universal out-of-supply-chain package detection across Fedora (.rpm), Ubuntu
   and Debian (.deb), Arch (.pkg.tar.zst / AUR), and unmanaged AppImages, plus

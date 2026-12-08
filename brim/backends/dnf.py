@@ -9,6 +9,7 @@ prompt, and so every dnf.conf rule (excludepkgs included) still applies.
 from __future__ import annotations
 
 import subprocess
+import threading
 
 import libdnf5
 
@@ -33,12 +34,13 @@ class DnfBackend(Backend):
 
     def __init__(self) -> None:
         self._base: libdnf5.base.Base | None = None
+        self._lock = threading.RLock()
 
     @property
     def available(self) -> bool:
         return self.has("dnf5")
 
-    def _fresh_base(self, load_available: bool = True) -> libdnf5.base.Base:
+    def _fresh_base(self, load_available: bool = True, store: bool = False) -> libdnf5.base.Base:
         base = libdnf5.base.Base()
         base.load_config()
         base.setup()
@@ -50,11 +52,13 @@ class DnfBackend(Backend):
             sack.load_repos()
         else:
             sack.load_repos(libdnf5.repo.Repo.Type_SYSTEM)
-        self._base = base
+        if store:
+            with self._lock:
+                self._base = base
         return base
 
     def load(self) -> list[Package]:
-        base = self._fresh_base()
+        base = self._fresh_base(load_available=True, store=False)
 
         # A name+arch can be installed several times over: kernels and akmod
         # built modules both do it. Keep the newest as the visible row and
@@ -157,6 +161,8 @@ class DnfBackend(Backend):
                     description=p.get_description() or "",
                 )
             )
+        with self._lock:
+            self._base = base
         return out
 
     def search_deep(self, query: str) -> list[Package]:
@@ -167,9 +173,15 @@ class DnfBackend(Backend):
         lookups in libdnf5 and come back in well under a tenth of a second.
         """
         query = query.strip()
-        if len(query) < 2 or self._base is None:
+        if len(query) < 2:
             return []
-        base = self._base
+        with self._lock:
+            base = self._base
+            if base is None:
+                return []
+            return self._search_deep_locked(base, query)
+
+    def _search_deep_locked(self, base: libdnf5.base.Base, query: str) -> list[Package]:
         # filter_provides and filter_file only accept a case sensitive GLOB.
         # Passing IGLOB trips a C++ assertion that aborts the process, so the
         # comparison type per filter below is deliberate, not incidental.
@@ -264,11 +276,12 @@ class DnfBackend(Backend):
 
     def excludes(self) -> list[str]:
         """Whatever excludepkgs holds back, read straight from the config."""
-        base = self._base or self._fresh_base(load_available=False)
-        try:
-            return list(base.get_config().get_excludepkgs_option().get_value())
-        except Exception:
-            return []
+        with self._lock:
+            base = self._base or self._fresh_base(load_available=False, store=False)
+            try:
+                return list(base.get_config().get_excludepkgs_option().get_value())
+            except Exception:
+                return []
 
     def verify_local_rpm(self, path: str) -> Preview:
         """Resolve a downloaded RPM before it is allowed anywhere near rpm.
@@ -325,9 +338,13 @@ class DnfBackend(Backend):
 
     def details(self, pkg: Package) -> dict:
         """Build date, install date, packager, dependencies, changelog."""
-        base = self._base
-        if base is None:
-            return {}
+        with self._lock:
+            base = self._base
+            if base is None:
+                return {}
+            return self._details_locked(base, pkg)
+
+    def _details_locked(self, base: libdnf5.base.Base, pkg: Package) -> dict:
         try:
             q = libdnf5.rpm.PackageQuery(base)
             q.filter_name([pkg.name])
@@ -449,7 +466,9 @@ class DnfBackend(Backend):
             return Preview(problems=[f"Could not resolve: {exc}"])
 
     def sources(self) -> list[Source]:
-        base = self._base or self._fresh_base(load_available=False)
+        # Always read repo configs fresh so toggling a repo reflects disk state immediately,
+        # without sharing or mutating self._base across threads.
+        base = self._fresh_base(load_available=False, store=False)
         out: list[Source] = []
         try:
             rq = libdnf5.repo.RepoQuery(base)

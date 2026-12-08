@@ -1,6 +1,6 @@
 """Version and release repository shared by the builders and updater."""
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 APP_ID = "io.github.gabrielmf1998.brim"
 APP_NAME = "Brim"
