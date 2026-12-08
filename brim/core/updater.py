@@ -21,6 +21,7 @@ from .platform import native_backend
 from ..version import (
     GITHUB_API,
     GITHUB_REPO,
+    GITLAB_REPO,
     __version__,
     is_newer,
 )
@@ -133,32 +134,79 @@ def _pick_assets(names_urls: list[tuple[str, str]], release: Release) -> None:
 
 
 def fetch_github() -> Release | None:
-    data = _get_json(f"{GITHUB_API}/repos/{GITHUB_REPO}/releases/latest")
-    if not isinstance(data, dict) or not data.get("tag_name"):
+    try:
+        data = _get_json(f"{GITHUB_API}/repos/{GITHUB_REPO}/releases/latest")
+        if isinstance(data, dict) and data.get("tag_name"):
+            release = Release(
+                version=data["tag_name"],
+                notes=(data.get("body") or "").strip(),
+                host="GitHub",
+                url=data.get("html_url", ""),
+            )
+            _pick_assets(
+                [(a.get("name", ""), a.get("browser_download_url", "")) for a in data.get("assets", [])],
+                release,
+            )
+            return release
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 429):
+            raise
+    except Exception:
+        pass
+
+    # Fallback without API rate limits: follow /releases/latest + expanded_assets.
+    from .sideload import _assets_github_web
+
+    tag, assets, rel_url = _assets_github_web(GITHUB_REPO)
+    if not tag:
         return None
     release = Release(
-        version=data["tag_name"],
-        notes=(data.get("body") or "").strip(),
+        version=tag,
+        notes="",
         host="GitHub",
-        url=data.get("html_url", ""),
+        url=rel_url,
     )
+    _pick_assets(assets, release)
+    return release
+
+
+def fetch_gitlab() -> Release | None:
+    import urllib.parse
+
+    encoded = urllib.parse.quote(GITLAB_REPO, safe="")
+    data = _get_json(f"https://gitlab.com/api/v4/projects/{encoded}/releases")
+    if not isinstance(data, list) or not data:
+        return None
+    entry = data[0]
+    tag = entry.get("tag_name") or ""
+    if not tag:
+        return None
+    release = Release(
+        version=tag,
+        notes=(entry.get("description") or "").strip(),
+        host="GitLab",
+        url=(entry.get("_links") or {}).get("self") or f"https://gitlab.com/{GITLAB_REPO}/-/releases",
+    )
+    links = (entry.get("assets") or {}).get("links") or []
     _pick_assets(
-        [(a.get("name", ""), a.get("browser_download_url", "")) for a in data.get("assets", [])],
+        [(l.get("name", ""), l.get("direct_asset_url") or l.get("url", "")) for l in links],
         release,
     )
     return release
 
 
 def latest_release() -> tuple[Release | None, str]:
-    try:
-        release = fetch_github()
-        if release and release.version:
-            return release, ""
-        return None, "No releases published on GitHub yet"
-    except urllib.error.HTTPError as exc:
-        return None, f"GitHub: HTTP {exc.code}"
-    except Exception as exc:
-        return None, f"GitHub: {str(exc)[:80]}"
+    errors: list[str] = []
+    for name, fn in (("GitHub", fetch_github), ("GitLab", fetch_gitlab)):
+        try:
+            release = fn()
+            if release and release.version:
+                return release, ""
+        except urllib.error.HTTPError as exc:
+            errors.append(f"{name}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"{name}: {str(exc)[:80]}")
+    return None, "; ".join(errors) or "No releases published yet"
 
 
 class UpdateCheck(QThread):

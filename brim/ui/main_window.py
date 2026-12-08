@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -37,21 +38,26 @@ PAGE_BROWSE, PAGE_SOURCES, PAGE_SETTINGS, PAGE_HELP = range(4)
 class CatalogLoader(Worker):
     done = Signal(list, dict)
 
-    def __init__(self, catalog, enabled: set[str]) -> None:
+    def __init__(self, catalog, enabled: set[str], scan_downloads: bool = True) -> None:
         super().__init__()
         self.catalog = catalog
         self.enabled = enabled
+        self.scan_downloads = scan_downloads
 
     def run(self) -> None:
-        packages = self.catalog.reload(self.enabled)
-        if "copr" in self.enabled:
-            dnf = self.catalog.backends.get("dnf")
-            if dnf is not None:
-                try:
-                    ids = {source.key for source in dnf.sources() if source.enabled}
-                except Exception:
-                    ids = set()
+        packages = self.catalog.reload(self.enabled, scan_downloads=self.scan_downloads)
+        dnf = self.catalog.backends.get("dnf")
+        if dnf is not None and (
+            "copr" in self.enabled or "fedora_extra" in self.enabled
+        ):
+            try:
+                ids = {source.key for source in dnf.sources() if source.enabled}
+            except Exception:
+                ids = set()
+            if "copr" in self.catalog.backends:
                 self.catalog.backends["copr"].enabled_repo_ids = ids
+            if "fedora_extra" in self.catalog.backends:
+                self.catalog.backends["fedora_extra"].enabled_repo_ids = ids
         self.done.emit(packages, dict(self.catalog.errors))
 
 
@@ -199,9 +205,14 @@ class MainWindow(QMainWindow):
         self.browse.sources_changed.connect(self._sync_source_toggles)
         self.browse.reload_requested.connect(lambda: self.reload())
         self.browse.open_help_requested.connect(lambda: self.go(PAGE_HELP))
+        self.browse.track_upstream_requested.connect(self._track_upstream)
+        self.browse.integrate_appimage_requested.connect(self._integrate_appimage)
         self.settings.backends_changed.connect(self._on_backends_changed)
         self.settings.update_available.connect(self._on_brim_update)
         self.settings.update_mode_changed.connect(self._arm_self_update_timer)
+        self.settings.check_sideload_requested.connect(
+            lambda: self._start_sideload_check(quiet=False)
+        )
 
     def attach_tray(self, tray) -> None:
         self.tray = tray
@@ -250,7 +261,11 @@ class MainWindow(QMainWindow):
         self.act_reload.setEnabled(False)
         if not quiet:
             self.status_label.setText("Reading every enabled source")
-        self._loader = CatalogLoader(self.catalog, self.enabled_backends())
+        self._loader = CatalogLoader(
+            self.catalog,
+            self.enabled_backends(),
+            scan_downloads=bool(self.config.get("scan_downloads", True)),
+        )
         self._loader.done.connect(lambda pkgs, errs: self._on_loaded(pkgs, errs, quiet))
         self._loader.start()
 
@@ -307,13 +322,15 @@ class MainWindow(QMainWindow):
     def _start_sideload_check(self, quiet: bool) -> None:
         if self._sideload and self._sideload.isRunning():
             return
-        backend = self.catalog.backends.get("dnf")
-        if backend is None:
-            return
-        try:
-            excludes = backend.excludes()
-        except Exception:
-            excludes = []
+        excludes: list[str] = []
+        dnf = self.catalog.backends.get("dnf")
+        if dnf is not None and hasattr(dnf, "excludes"):
+            try:
+                excludes = dnf.excludes()
+            except Exception:
+                excludes = []
+        if not quiet:
+            self.status.showMessage("Checking external & sideloaded packages upstream…", 6000)
         self._sideload = SideloadCheck(
             self.catalog, dict(self.config.get("sideload_map") or {}), excludes
         )
@@ -323,6 +340,13 @@ class MainWindow(QMainWindow):
     def _on_sideload(self, marked: int, skipped: dict, quiet: bool) -> None:
         self.sideload_skipped = skipped
         if not marked:
+            if not quiet:
+                ext_count = len(self.catalog.external_packages())
+                if ext_count:
+                    self.status.showMessage(
+                        f"Checked {ext_count} external package(s) — all tracked packages are up to date.",
+                        8000,
+                    )
             return
 
         self.browse.set_packages(self.catalog.packages)
@@ -334,7 +358,7 @@ class MainWindow(QMainWindow):
         )
         plural = "s" if marked != 1 else ""
         self.status.showMessage(
-            f"{marked} hand installed package{plural} has a newer build upstream. "
+            f"{marked} external package{plural} has a newer build upstream. "
             "No repository was watching them.",
             18000,
         )
@@ -349,6 +373,41 @@ class MainWindow(QMainWindow):
                 f"{count} update{plural} ready to install",
                 "system-software-update",
             )
+
+    def _track_upstream(self, pkg: Package) -> None:
+        from ..core.sideload import resolve_source
+
+        mapping = dict(self.config.get("sideload_map") or {})
+        current = mapping.get(pkg.name) or resolve_source(pkg.name, pkg.url, mapping) or ""
+        text, ok = QInputDialog.getText(
+            self,
+            f"Track upstream releases — {pkg.name}",
+            f"Point <b>{pkg.name}</b> at its upstream project so Brim checks for new releases.<br><br>"
+            "Accepted formats: <code>github:owner/repo</code>, <code>gitlab:owner/repo</code>, "
+            "<code>codeberg:owner/repo</code>, or paste a full project URL.<br>"
+            "Leave blank to remove a custom mapping.",
+            text=current,
+        )
+        if not ok:
+            return
+        value = text.strip()
+        if value:
+            mapping[pkg.name] = value
+        else:
+            mapping.pop(pkg.name, None)
+        self.config.set("sideload_map", mapping)
+        self._start_sideload_check(quiet=False)
+
+    def _integrate_appimage(self, pkg: Package) -> None:
+        path_str = str(pkg.extra.get("path", ""))
+        if not path_str or not Path(path_str).exists():
+            QMessageBox.warning(self, "AppImage", "The AppImage file no longer exists on disk.")
+            return
+        dialog = OutputDialog(f"Integrating {pkg.name}", self)
+        self._runner = LocalFileRunner(Path(path_str), self.catalog.backends, self)
+        dialog.attach(self._runner)
+        dialog.exec()
+        self.reload()
 
     def _sync_source_toggles(self) -> None:
         """Chips changed: mirror them everywhere, without reloading."""

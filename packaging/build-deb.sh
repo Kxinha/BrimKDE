@@ -20,7 +20,7 @@ Section: admin
 Priority: optional
 Installed-Size: $installed_size
 Maintainer: Kxinha <kxinha@users.noreply.github.com>
-Homepage: https://github.com/Kxinha/Brim-KDE-Fedora-Package
+Homepage: https://github.com/Kxinha/BrimKDE
 Depends: python3 (>= 3.10), python3-apt, python3-pyside6.qtwidgets, qt6-svg-plugins, apt, pkexec, hicolor-icon-theme
 Recommends: qt6-wayland, qt6-gtk-platformtheme
 Suggests: flatpak, extrepo, software-properties-common

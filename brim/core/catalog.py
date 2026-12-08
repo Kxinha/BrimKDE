@@ -22,7 +22,7 @@ class Catalog:
             if bid in enabled_ids and b.available
         ]
 
-    def reload(self, enabled_ids: set[str]) -> list[Package]:
+    def reload(self, enabled_ids: set[str], scan_downloads: bool = True) -> list[Package]:
         """Load every enabled backend at once. Slowest one sets the pace."""
         self.errors.clear()
         backends = self.active(enabled_ids)
@@ -38,6 +38,16 @@ class Catalog:
         with ThreadPoolExecutor(max_workers=max(1, len(backends))) as pool:
             for chunk in pool.map(run, backends):
                 results.extend(chunk)
+
+        if scan_downloads:
+            from .platform import native_backend
+            from .sideload import scan_local_installers
+
+            try:
+                local_files = scan_local_installers(native_backend(), results)
+                results.extend(local_files)
+            except Exception as exc:
+                self.errors["downloads"] = str(exc)
 
         self.packages = results
         return results
@@ -86,11 +96,11 @@ class Catalog:
         return out
 
     def check_sideload(self, user_map: dict, excludes: list) -> tuple[int, dict]:
-        """Mark hand installed RPMs that have a newer build upstream.
+        """Mark out-of-supply-chain installed packages that have a newer build upstream.
 
-        These carry no repository, so dnf will never offer them anything.
-        Rather than inventing a parallel package list, the existing installed
-        entry is promoted to upgradable and told where the new build lives.
+        Works across Fedora (.rpm), Ubuntu/Debian (.deb), Arch (AUR / .pkg.tar.zst),
+        and AppImage. Rather than inventing a parallel package list, the existing
+        installed entry is promoted to upgradable and told where the new build lives.
         """
         from .sideload import SideloadChecker
 
@@ -101,29 +111,50 @@ class Catalog:
             self.errors["sideload"] = str(exc)
             return 0, {}
 
-        by_name = {
-            p.name: p
+        by_src_name = {
+            (p.source, p.name): p
             for p in self.packages
-            if p.source == "dnf" and p.installed
+            if p.installed and not p.extra.get("local_installer")
         }
         marked = 0
         for upstream in found:
-            pkg = by_name.get(upstream.name)
+            pkg = by_src_name.get((upstream.source_backend, upstream.name))
             if pkg is None:
                 continue
             pkg.state = State.UPGRADABLE
             pkg.installed_version = upstream.installed_version
             pkg.version = upstream.new_version
-            pkg.origin = f"upstream, {upstream.forge}"
+            pkg.origin = (
+                "AUR update"
+                if upstream.kind == "aur"
+                else f"upstream, {upstream.forge}"
+            )
             pkg.extra = dict(pkg.extra)
+            pkg.extra["sideloaded"] = True
             pkg.extra["sideload"] = {
-                "rpm_url": upstream.rpm_url,
-                "rpm_name": upstream.rpm_name,
+                "rpm_url": upstream.asset_url,
+                "rpm_name": upstream.asset_name,
+                "asset_url": upstream.asset_url,
+                "asset_name": upstream.asset_name,
                 "release_url": upstream.release_url,
                 "forge": upstream.forge,
+                "pkg_format": upstream.pkg_format,
+                "kind": upstream.kind,
             }
             marked += 1
         return marked, dict(checker.skipped)
+
+    def external_packages(self) -> list[Package]:
+        """All out-of-supply-chain packages: sideloaded installed apps and downloaded installers."""
+        from .sideload import UNMANAGED_REPOS
+
+        return [
+            p
+            for p in self.packages
+            if p.extra.get("sideloaded")
+            or p.extra.get("local_installer")
+            or (p.installed and p.origin in UNMANAGED_REPOS)
+        ]
 
     def upgradable(self) -> list[Package]:
         return [p for p in self.packages if p.state is State.UPGRADABLE]

@@ -29,7 +29,12 @@ from .threads import Worker, stop_thread
 
 
 def full_system_upgrade(action: str, packages: list[Package]) -> bool:
-    return action in ("install", "upgrade") and any(p.source == "pacman" for p in packages)
+    return action in ("install", "upgrade") and any(
+        p.source == "pacman"
+        and not p.extra.get("local_file")
+        and not p.extra.get("sideload")
+        for p in packages
+    )
 
 
 class PreviewLoader(Worker):
@@ -136,7 +141,12 @@ class PreviewDialog(QDialog):
             )
             return
         for source_id in ("dnf", "apt", "pacman"):
-            native_pkgs = [p for p in self.packages if p.source == source_id]
+            native_pkgs = [
+                p for p in self.packages
+                if p.source == source_id
+                and not p.extra.get("local_file")
+                and not p.extra.get("sideload")
+            ]
             backend = self.catalog.backends.get(source_id)
             if native_pkgs and backend is not None:
                 if source_id == "pacman" and self.action != "remove":
@@ -145,6 +155,37 @@ class PreviewDialog(QDialog):
                 self._loader.done.connect(self._on_preview)
                 self._loader.start()
                 return
+
+        # Local .rpm or .deb installer files can also be verified in advance.
+        local_verify = [
+            p for p in self.packages
+            if p.extra.get("local_file") and p.extra.get("pkg_format") in ("rpm", "deb")
+        ]
+        if len(local_verify) == 1:
+            p = local_verify[0]
+            fmt = p.extra["pkg_format"]
+            backend = self.catalog.backends.get("dnf" if fmt == "rpm" else "apt")
+            method = "verify_local_rpm" if fmt == "rpm" else "verify_local_deb"
+            if backend is not None and hasattr(backend, method):
+                class _LocalVerify(Worker):
+                    done = Signal(object)
+
+                    def __init__(self, fn, path):
+                        super().__init__()
+                        self._fn = fn
+                        self._path = path
+
+                    def run(self):
+                        try:
+                            self.done.emit(self._fn(self._path))
+                        except Exception:
+                            self.done.emit(None)
+
+                self._loader = _LocalVerify(getattr(backend, method), str(p.extra["local_file"]))
+                self._loader.done.connect(self._on_preview)
+                self._loader.start()
+                return
+
         self.bar.hide()
         self.subtitle.setText(self._other_sources_note())
 
@@ -193,27 +234,72 @@ class PreviewDialog(QDialog):
 
         lines: list[str] = []
         for source, pkgs in groups.items():
+            local_pkgs = [p for p in pkgs if p.extra.get("local_file")]
+            side_pkgs = [p for p in pkgs if p.extra.get("sideload") and self.action == "upgrade"]
+            plain_pkgs = [p for p in pkgs if p not in local_pkgs and p not in side_pkgs]
+
+            for p in local_pkgs:
+                path = shlex.quote(str(p.extra["local_file"]))
+                fmt = p.extra.get("pkg_format", "")
+                if fmt == "rpm":
+                    lines.append(f"pkexec dnf5 install -y {path}")
+                elif fmt == "deb":
+                    lines.append(f"pkexec apt-get install -y --no-remove {path}")
+                elif fmt == "pacman":
+                    lines.append(f"pkexec pacman -U --noconfirm {path}")
+                elif fmt == "appimage":
+                    lines.append(f"Copy {p.name} to ~/Applications and create desktop launcher")
+
+            for p in side_pkgs:
+                info = p.extra["sideload"]
+                if info.get("kind") == "aur":
+                    aur_b = self.catalog.backends.get("aur")
+                    if aur_b is not None:
+                        lines.append(" ".join(shlex.quote(a) for a in aur_b.install_cmd([p])))
+                else:
+                    asset = info.get("asset_name") or info.get("rpm_name") or p.name
+                    fmt = info.get("pkg_format", "")
+                    if fmt == "rpm":
+                        lines.append(f"Download {asset}, verify with libdnf5, then: pkexec dnf5 install -y {shlex.quote(asset)}")
+                    elif fmt == "deb":
+                        lines.append(f"Download {asset}, verify with apt-get --simulate, then: pkexec apt-get install -y --no-remove {shlex.quote(asset)}")
+                    elif fmt == "pacman":
+                        lines.append(f"Download {asset}, then: pkexec pacman -U --noconfirm {shlex.quote(asset)}")
+                    else:
+                        lines.append(f"Download {asset} to ~/Applications and update desktop launcher")
+
+            if not plain_pkgs:
+                continue
+
+            if source == "upstream":
+                for p in plain_pkgs:
+                    fmt = p.extra.get("pkg_format", "")
+                    lines.append(
+                        f"Download latest upstream {fmt or 'package'} for {p.name}, verify, and install"
+                    )
+                continue
+
             if source == "appimage":
                 verb = "Remove from ~/Applications" if self.action == "remove" else "Download to ~/Applications and create launcher"
-                lines.append(f"{verb}: {', '.join(p.name for p in pkgs)}")
+                lines.append(f"{verb}: {', '.join(p.name for p in plain_pkgs)}")
                 continue
             backend = self.catalog.backends.get(source)
             if backend is None:
                 continue
             try:
                 if self.action == "install":
-                    cmd = backend.install_cmd(pkgs)
+                    cmd = backend.install_cmd(plain_pkgs)
                 elif self.action == "remove":
-                    cmd = backend.remove_cmd(pkgs)
+                    cmd = backend.remove_cmd(plain_pkgs)
                 else:
-                    cmd = backend.upgrade_cmd(pkgs)
+                    cmd = backend.upgrade_cmd(plain_pkgs)
             except NotImplementedError:
                 continue
             needs_root = backend.needs_root or (source == "aur" and self.action == "remove")
             if needs_root and os.geteuid() != 0:
                 cmd = ["pkexec", *cmd]
             if source == "aur" and self.action != "remove" and getattr(backend, "helper", lambda: None)() == "makepkg":
-                names = " ".join(shlex.quote(p.key) for p in pkgs)
+                names = " ".join(shlex.quote(p.key) for p in plain_pkgs)
                 lines.append(f"git clone AUR repo && makepkg -si --noconfirm (PACMAN_AUTH=pkexec)  # {names}")
             else:
                 lines.append(" ".join(shlex.quote(arg) for arg in cmd))
@@ -288,6 +374,23 @@ class PreviewDialog(QDialog):
                 f"third-party repository: {escape(names)}</b></p>"
                 "<p style='margin:2px 0 0 0;opacity:0.8;'>Extrepo installs the vendor's verified "
                 "signing key and refreshes APT so you can install and update packages from it.</p>"
+            )
+
+        fedora_extras = sorted({p.origin for p in self.packages if p.source == "fedora_extra"})
+        if fedora_extras and self.action == "install":
+            html += (
+                f"<p style='margin-top:14px;color:{warn};'><b>This enables extra Fedora "
+                f"repository: {escape(', '.join(fedora_extras))}</b></p>"
+                "<p style='margin:2px 0 0 0;opacity:0.8;'>Once enabled, DNF5 manages updates "
+                "for packages from this repository automatically.</p>"
+            )
+
+        if any(p.source == "upstream" or p.extra.get("local_file") for p in self.packages):
+            html += (
+                f"<p style='margin-top:14px;color:{warn};'><b>External package outside "
+                "official distro repositories</b></p>"
+                "<p style='margin:2px 0 0 0;opacity:0.8;'>Brim verifies native packages "
+                "before installing and tracks future upstream releases automatically.</p>"
             )
 
         if any(p.source == "appimage" for p in self.packages) and self.action == "install":

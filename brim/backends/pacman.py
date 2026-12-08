@@ -4,9 +4,33 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tarfile
 from pathlib import Path
 
 from .base import Backend, Package, Preview, PreviewItem, Source, State
+
+
+def _parse_desc_sections(text: str) -> dict[str, list[str]]:
+    """Parse a Pacman local/sync 'desc' file into {SECTION: [lines...]}."""
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for line in text.splitlines():
+        if line.startswith("%") and line.endswith("%") and len(line) > 2:
+            current = line[1:-1]
+            sections.setdefault(current, [])
+        elif line and current:
+            sections[current].append(line)
+    return sections
+
+
+def _first(sections: dict[str, list[str]], key: str) -> str:
+    vals = sections.get(key)
+    return vals[0] if vals else ""
+
+
+def _int_field(sections: dict[str, list[str]], key: str) -> int:
+    raw = _first(sections, key)
+    return int(raw) if raw.isdigit() else 0
 
 
 def _parse_size(text: str) -> int:
@@ -53,9 +77,76 @@ class PacmanBackend(Backend):
     label = "Pacman"
     needs_root = True
 
+    def __init__(self) -> None:
+        self._deep_index: list[tuple[Package, str]] = []
+
     @property
     def available(self) -> bool:
         return self.has("pacman")
+
+    def _db_path(self) -> Path:
+        if self.has("pacman-conf"):
+            try:
+                proc = subprocess.run(
+                    ["pacman-conf", "DBPath"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return Path(proc.stdout.strip())
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return Path("/var/lib/pacman")
+
+    def _repo_order(self) -> list[str]:
+        if self.has("pacman-conf"):
+            try:
+                proc = subprocess.run(
+                    ["pacman-conf", "--repo-list"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                if proc.returncode == 0:
+                    repos = [r.strip() for r in proc.stdout.splitlines() if r.strip()]
+                    if repos:
+                        return repos
+            except (OSError, subprocess.SubprocessError):
+                pass
+        conf = Path("/etc/pacman.conf")
+        repos: list[str] = []
+        if conf.exists():
+            for line in conf.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    section = stripped[1:-1].strip()
+                    if section and section != "options":
+                        repos.append(section)
+        return repos
+
+    def _read_local_descs(self, db_path: Path) -> dict[str, dict[str, list[str]]]:
+        local_dir = db_path / "local"
+        meta: dict[str, dict[str, list[str]]] = {}
+        if not local_dir.is_dir():
+            return meta
+        try:
+            for entry in local_dir.iterdir():
+                desc_file = entry / "desc"
+                if not desc_file.is_file():
+                    continue
+                try:
+                    sec = _parse_desc_sections(desc_file.read_text(encoding="utf-8", errors="replace"))
+                    name = _first(sec, "NAME")
+                    if name:
+                        meta[name] = sec
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return meta
 
     def _read(self, *args: str, empty_ok: bool = False) -> str:
         proc = subprocess.run(
@@ -81,11 +172,20 @@ class PacmanBackend(Backend):
         return proc.stdout
 
     def load(self) -> list[Package]:
+        db_path = self._db_path()
+        local_descs = self._read_local_descs(db_path)
+
         installed: dict[str, str] = {}
-        for line in self._read("-Q", empty_ok=True).splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                installed[parts[0]] = parts[1]
+        if local_descs:
+            for name, sec in local_descs.items():
+                ver = _first(sec, "VERSION")
+                if ver:
+                    installed[name] = ver
+        else:
+            for line in self._read("-Q", empty_ok=True).splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    installed[parts[0]] = parts[1]
 
         upgrades: dict[str, str] = {}
         for line in self._read("-Qu", empty_ok=True).splitlines():
@@ -95,34 +195,104 @@ class PacmanBackend(Backend):
                 upgrades[parts[0]] = parts[3]
 
         packages: dict[str, Package] = {}
-        lines = iter(self._read("-Ss", "--", ".", empty_ok=True).splitlines())
-        for line in lines:
-            parts = line.split()
-            if len(parts) < 2 or "/" not in parts[0]:
-                continue
-            target, version = parts[0], parts[1]
-            repo, name = target.split("/", 1)
-            summary = next(lines, "").strip()
-            if name in packages:
-                continue  # pacman uses the first repository with a matching name
-            current = installed.get(name, "")
-            state = State.AVAILABLE
-            if name in upgrades:
-                state = State.UPGRADABLE
-                version = upgrades[name]
-            elif current:
-                state = State.INSTALLED
-                version = current
-            packages[name] = Package(
-                key=name, name=name, version=version, summary=summary,
-                source=self.id, origin=repo, state=state, installed_version=current,
-            )
+        deep_index: list[tuple[Package, str]] = []
+
+        # Read sync databases directly to obtain exact package sizes, URLs,
+        # architectures, groups and provides in a single pass (~450ms).
+        sync_dir = db_path / "sync"
+        loaded_from_db = False
+        if sync_dir.is_dir():
+            repos = self._repo_order()
+            for repo in repos:
+                db_file = sync_dir / f"{repo}.db"
+                if not db_file.is_file():
+                    continue
+                try:
+                    with tarfile.open(db_file, "r:*") as tf:
+                        for member in tf:
+                            if not member.name.endswith("/desc"):
+                                continue
+                            fh = tf.extractfile(member)
+                            if fh is None:
+                                continue
+                            sec = _parse_desc_sections(fh.read().decode("utf-8", errors="replace"))
+                            name = _first(sec, "NAME")
+                            if not name or name in packages:
+                                continue
+                            version = _first(sec, "VERSION")
+                            summary = _first(sec, "DESC")
+                            current = installed.get(name, "")
+                            state = State.AVAILABLE
+                            if name in upgrades:
+                                state = State.UPGRADABLE
+                                version = upgrades[name]
+                            elif current:
+                                state = State.INSTALLED
+                                version = current
+
+                            loc = local_descs.get(name)
+                            if current and loc:
+                                size = _int_field(loc, "SIZE") or _int_field(sec, "ISIZE")
+                            else:
+                                size = _int_field(sec, "CSIZE") or _int_field(sec, "ISIZE")
+
+                            pkg = Package(
+                                key=name,
+                                name=name,
+                                version=version,
+                                summary=summary,
+                                source=self.id,
+                                origin=repo,
+                                state=state,
+                                arch=_first(sec, "ARCH"),
+                                installed_version=current,
+                                size=size,
+                                license=", ".join(sec.get("LICENSE", [])),
+                                url=_first(sec, "URL"),
+                            )
+                            packages[name] = pkg
+                            extra_tokens = " ".join(
+                                sec.get("GROUPS", []) + sec.get("PROVIDES", [])
+                            ).lower()
+                            if extra_tokens:
+                                deep_index.append((pkg, extra_tokens))
+                    loaded_from_db = True
+                except Exception:
+                    continue
+
+        if not loaded_from_db:
+            lines = iter(self._read("-Ss", "--", ".", empty_ok=True).splitlines())
+            for line in lines:
+                parts = line.split()
+                if len(parts) < 2 or "/" not in parts[0]:
+                    continue
+                target, version = parts[0], parts[1]
+                repo, name = target.split("/", 1)
+                summary = next(lines, "").strip()
+                if name in packages:
+                    continue
+                current = installed.get(name, "")
+                state = State.AVAILABLE
+                if name in upgrades:
+                    state = State.UPGRADABLE
+                    version = upgrades[name]
+                elif current:
+                    state = State.INSTALLED
+                    version = current
+                loc = local_descs.get(name)
+                size = _int_field(loc, "SIZE") if (current and loc) else 0
+                packages[name] = Package(
+                    key=name, name=name, version=version, summary=summary,
+                    source=self.id, origin=repo, state=state,
+                    installed_version=current, size=size,
+                )
 
         local_only = [name for name in installed if name not in packages]
         local_meta: dict[str, dict[str, str]] = {}
-        if local_only:
+        missing_descs = [name for name in local_only if name not in local_descs]
+        if missing_descs:
             try:
-                raw = self._read("-Qi", "--", *local_only)
+                raw = self._read("-Qi", "--", *missing_descs)
                 for block in _parse_info_blocks(raw):
                     if block.get("Name"):
                         local_meta[block["Name"]] = block
@@ -131,22 +301,70 @@ class PacmanBackend(Backend):
 
         for name in local_only:
             version = installed[name]
-            meta = local_meta.get(name, {})
+            loc = local_descs.get(name)
+            if loc:
+                summary = _first(loc, "DESC")
+                arch = _first(loc, "ARCH")
+                size = _int_field(loc, "SIZE")
+                lic = ", ".join(loc.get("LICENSE", []))
+                url = _first(loc, "URL")
+            else:
+                meta = local_meta.get(name, {})
+                summary = meta.get("Description", "")
+                arch = meta.get("Architecture", "")
+                size = _parse_size(meta.get("Installed Size", ""))
+                lic = meta.get("Licenses", "")
+                url = meta.get("URL", "")
             packages[name] = Package(
                 key=name,
                 name=name,
                 version=version,
-                summary=meta.get("Description", ""),
+                summary=summary,
                 source=self.id,
-                origin="local",
+                origin="local (.pkg)",
                 state=State.INSTALLED,
-                arch=meta.get("Architecture", ""),
+                arch=arch,
                 installed_version=version,
-                size=_parse_size(meta.get("Installed Size", "")),
-                license=meta.get("Licenses", ""),
-                url=meta.get("URL", ""),
+                size=size,
+                license=lic,
+                url="" if url == "None" else url,
+                extra={"sideloaded": True},
             )
+
+        self._deep_index = deep_index
         return list(packages.values())
+
+    def search_deep(self, query: str) -> list[Package]:
+        """Match Pacman package groups and provided capabilities."""
+        query = query.strip().lower()
+        if len(query) < 2 or not self._deep_index:
+            return []
+        tokens = [t for t in query.split() if len(t) >= 2] or [query]
+        out: list[Package] = []
+        for pkg, hay in self._deep_index:
+            if query in pkg.name.lower() or query in pkg.summary.lower():
+                continue
+            if all(tok in hay for tok in tokens):
+                out.append(
+                    Package(
+                        key=pkg.key,
+                        name=pkg.name,
+                        version=pkg.version,
+                        summary=pkg.summary,
+                        source=pkg.source,
+                        origin=pkg.origin,
+                        state=pkg.state,
+                        arch=pkg.arch,
+                        installed_version=pkg.installed_version,
+                        size=pkg.size,
+                        license=pkg.license,
+                        url=pkg.url,
+                        extra={"match_reason": "provides or group matches this"},
+                    )
+                )
+                if len(out) >= 60:
+                    break
+        return out
 
     def details(self, pkg: Package) -> dict:
         flag = "-Qi" if pkg.state == State.INSTALLED else "-Si"

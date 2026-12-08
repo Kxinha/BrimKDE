@@ -1,11 +1,12 @@
 """Version and release repository shared by the builders and updater."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 APP_ID = "io.github.gabrielmf1998.brim"
 APP_NAME = "Brim"
 
-GITHUB_REPO = "Kxinha/Brim-KDE-Fedora-Package"
+GITHUB_REPO = "Kxinha/BrimKDE"
+GITLAB_REPO = "kxinha/brim"
 GITHUB_API = "https://api.github.com"
 
 

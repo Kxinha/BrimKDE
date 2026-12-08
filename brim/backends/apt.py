@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 from .base import Backend, Package, Preview, PreviewItem, Source, State
 
@@ -11,6 +15,7 @@ DPKG_NONINTERACTIVE = (
     "-o", "Dpkg::Options::=--force-confdef",
     "-o", "Dpkg::Options::=--force-confold",
 )
+SYSTEM_SKIP_PREFIXES = ("linux-image-", "linux-headers-", "linux-modules-")
 
 
 def _record_summary(record) -> str:
@@ -80,12 +85,38 @@ class AptBackend(Backend):
                 state = State.AVAILABLE
             origins = version.origins
             origin = next((o.archive or o.origin for o in origins if o.site), "")
+            has_remote = bool(origin) or any(
+                o.site for ver in entry.versions for o in ver.origins
+            )
+            is_local = (
+                installed is not None
+                and not has_remote
+                and not entry.name.startswith(SYSTEM_SKIP_PREFIXES)
+            )
             summary = summaries.get((entry.name, version.architecture, version.version), "")
+            url = ""
+            description = ""
             if not summary and installed is not None:
                 try:
                     summary = installed.summary or ""
                 except Exception:
                     summary = ""
+            if is_local and installed is not None:
+                try:
+                    url = installed.homepage or ""
+                except Exception:
+                    url = ""
+                try:
+                    description = installed.description or ""
+                except Exception:
+                    description = ""
+
+            display_origin = (
+                "local (.deb)"
+                if is_local
+                else (origin or ("installed" if installed else "repository"))
+            )
+            extra = {"sideloaded": True} if is_local else {}
             packages.append(
                 Package(
                     key=entry.fullname,
@@ -93,14 +124,164 @@ class AptBackend(Backend):
                     version=version.version,
                     summary=summary,
                     source=self.id,
-                    origin=origin or ("installed" if installed else "repository"),
+                    origin=display_origin,
                     state=state,
                     arch=version.architecture,
                     installed_version=installed.version if installed else "",
                     size=version.installed_size if installed else version.size,
+                    url=url,
+                    description=description,
+                    extra=extra,
                 )
             )
         return packages
+
+    def search_deep(self, query: str) -> list[Package]:
+        """Search full APT package descriptions via apt-cache."""
+        query = query.strip()
+        if len(query) < 3 or not self.has("apt-cache"):
+            return []
+        tokens = [t for t in query.split() if len(t) >= 2]
+        if not tokens:
+            return []
+        try:
+            proc = subprocess.run(
+                ["apt-cache", "search", "--", *tokens],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=dict(os.environ, LC_ALL="C"),
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if proc.returncode != 0:
+            return []
+
+        low = query.lower()
+        hits: list[tuple[str, str]] = []
+        for line in proc.stdout.splitlines():
+            name, sep, summary = line.partition(" - ")
+            name = name.strip()
+            if not sep or not name:
+                continue
+            if low in name.lower():
+                continue
+            hits.append((name, summary.strip()))
+            if len(hits) >= 80:
+                break
+        if not hits:
+            return []
+
+        try:
+            import apt
+
+            cache = apt.Cache()
+        except Exception:
+            cache = None
+
+        out: list[Package] = []
+        for name, summary in hits:
+            ver_str = ""
+            arch = ""
+            size = 0
+            origin = "repository"
+            state = State.AVAILABLE
+            key = name
+            if cache is not None and name in cache:
+                entry = cache[name]
+                installed = entry.installed
+                cand = entry.candidate
+                ver = cand or installed
+                if ver is not None:
+                    key = entry.fullname
+                    ver_str = ver.version
+                    arch = ver.architecture
+                    size = ver.installed_size if installed else ver.size
+                    origins = ver.origins
+                    origin = next((o.archive or o.origin for o in origins if o.site), "") or (
+                        "installed" if installed else "repository"
+                    )
+                    if entry.is_upgradable:
+                        state = State.UPGRADABLE
+                    elif installed is not None:
+                        state = State.INSTALLED
+                        ver_str = installed.version
+            out.append(
+                Package(
+                    key=key,
+                    name=name,
+                    version=ver_str,
+                    summary=summary,
+                    source=self.id,
+                    origin=origin,
+                    state=state,
+                    arch=arch,
+                    size=size,
+                    extra={"match_reason": "description mentions this"},
+                )
+            )
+        return out
+
+    def verify_local_deb(self, path: str) -> Preview:
+        """Simulate installing a local .deb via apt-get without touching the system."""
+        src = Path(path)
+        if not src.exists():
+            return Preview(problems=[f"File not found: {path}"])
+        preview = Preview()
+        try:
+            with tempfile.TemporaryDirectory(prefix="brim-verify-deb-") as temp:
+                os.chmod(temp, 0o755)
+                staged = Path(temp) / src.name
+                shutil.copy2(src, staged)
+                os.chmod(staged, 0o644)
+                proc = subprocess.run(
+                    [
+                        "apt-get", "--simulate", "--no-remove",
+                        "-o", "Debug::NoLocking=1",
+                        "install", "--", str(staged),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    env=dict(os.environ, LC_ALL="C"),
+                    timeout=30,
+                )
+            for raw in (proc.stdout or "").splitlines():
+                line = raw.strip()
+                if line.startswith("Inst "):
+                    # Inst pkg [old] (new origin [arch])
+                    m = re.match(r"^Inst\s+(\S+)(?:\s+\[[^\]]+\])?\s+\(([^\s)]+)", line)
+                    if m:
+                        name, ver = m.group(1), m.group(2)
+                        is_up = "[" in line.split("(", 1)[0]
+                        bucket = preview.upgrade if is_up else preview.install
+                        bucket.append(
+                            PreviewItem(name=name, version=ver, origin="local .deb")
+                        )
+                elif line.startswith("Remv "):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        preview.remove.append(
+                            PreviewItem(name=parts[1], version="", origin="installed")
+                        )
+            if proc.returncode != 0:
+                errs = [
+                    ln.strip()
+                    for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
+                    if ln.strip().startswith(("E:", "The following packages have unmet"))
+                    or "Depends:" in ln
+                    or "Conflicts:" in ln
+                ]
+                preview.problems.extend(errs[:8] or [f"apt-get verification failed (exit {proc.returncode})"])
+            if preview.remove:
+                names = ", ".join(i.name for i in preview.remove[:6])
+                preview.problems.append(
+                    f"This would remove {len(preview.remove)} installed package(s): {names}"
+                )
+        except Exception as exc:
+            preview.problems.append(f"Could not verify this .deb package: {exc}")
+        return preview
 
     def details(self, pkg: Package) -> dict:
         import apt

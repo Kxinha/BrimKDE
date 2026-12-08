@@ -4,12 +4,12 @@ Brim is a Linux package manager for GNOME and KDE Plasma. It reads
 `/etc/os-release` and uses the installed distribution's native package manager.
 Browse, install, remove and update packages from the same Qt interface.
 
-| System | Native + Community backends | Brim package |
+| System | Native + Community & Extra backends | Brim package |
 | --- | --- | --- |
-| Fedora 44 with DNF5 | DNF5 + **COPR** + RPM Fusion | `.rpm` |
-| Ubuntu 26.04 / Pop!_OS / Mint | APT + **Launchpad PPA** | `.deb` |
-| Debian 13 (Trixie) | APT + **Debian Extrepo** | `.deb` |
-| Arch Linux / EndeavourOS / CachyOS / Manjaro | Pacman + **AUR** (`paru`/`yay`/built-in `makepkg`) | `.pkg.tar.zst` |
+| Fedora 44 with DNF5 | DNF5 + **Fusion & Terra** + **COPR** + **Upstream** | `.rpm` |
+| Ubuntu 26.04 / Pop!_OS / Mint | APT + **Launchpad PPA** + **Upstream** | `.deb` |
+| Debian 13 (Trixie) | APT + **Debian Extrepo** + **Upstream** | `.deb` |
+| Arch Linux / EndeavourOS / CachyOS / Manjaro | Pacman + **AUR** (`paru`/`yay`/built-in `makepkg`) + **Upstream** | `.pkg.tar.zst` |
 | Any supported family on x86-64 | Same native + community backends | `.AppImage` |
 
 Flatpak and AppImageHub are additional sources. Brim uses the desktop's Qt
@@ -63,7 +63,7 @@ their sizes and why they are included.
 
 ## Install
 
-Use the artifact for your distribution from the [release page](https://github.com/Kxinha/Brim-KDE-Fedora-Package/releases)
+Use the artifact for your distribution from the [release page](https://github.com/Kxinha/BrimKDE/releases)
 or build it locally into `dist/`. Run these examples from the directory
 containing the downloaded artifact.
 
@@ -97,27 +97,50 @@ no writable native backend in Brim.
 
 ## Package operations
 
+- **External & out-of-supply-chain package detection**: Brim automatically
+  detects apps installed outside distro repositories across **Fedora** (`.rpm`),
+  **Ubuntu & Debian** (`.deb`), **Arch** (foreign `.pkg.tar.zst` / AUR), and
+  unmanaged `.AppImage` files in `~/Applications` and `~/.local/bin`, plus
+  downloaded installers in `~/Downloads`. Open the **External** filter to
+  inspect, track upstream releases (GitHub, GitLab, Codeberg, AUR, or direct
+  vendor redirects), and install verified updates with one click.
+- **Powerful search & Fedora extras**: multi-word normalized search, Search
+  Options popover (descriptions, deep binaries/libraries, exact name, hide
+  `-devel`/`-dev`/`-doc` and 32-bit `i686` noise), live **Flathub API v2**
+  search (auto-adds Flathub on install), **Upstream** direct releases
+  (including `owner/repo` lookup), and on Fedora searchable **RPM Fusion** and
+  **Terra (Fyra Labs)** catalogs plus Fedora-release-aware **COPR** ranking.
+- **Sortable & freely resizable columns**: drag every column divider smoothly
+  (layout remembered across sessions) and click any column header to sort —
+  clicking **Size** sorts largest packages first, with real package sizes
+  loaded for DNF, APT, Pacman, Flatpak and AppImage.
 - **Zero-mystery transparency**: Brim displays the detected distro/desktop,
-  source trust badges (Official vs Community vs Sandboxed), dependency previews,
-  the **exact CLI command** before running any transaction, an **Installed Files**
-  inspector (`Files` button / right-click menu), and a universal **Install file…**
-  tool for downloaded `.rpm`, `.deb`, `.pkg.tar.zst`, and `.AppImage` files.
-- **Fedora (DNF5 + COPR)**: resolves dependencies before transactions, searches
-  all public COPR projects, offers RPM Fusion and `autoremove`, and checks
-  hand-installed RPMs against upstream releases.
+  source trust badges (Official vs Community vs Sandboxed vs External),
+  dependency previews, the **exact CLI command** before running any
+  transaction, an **Installed Files** inspector (`Files` button / right-click
+  menu), and a universal **Install file…** tool for downloaded `.rpm`, `.deb`,
+  `.pkg.tar.zst`, and `.AppImage` files.
+- **Fedora (DNF5 + Fusion & Terra + COPR)**: resolves dependencies before
+  transactions, searches RPM Fusion & Terra before enabling, ranks active
+  Fedora-compatible COPR builds, offers RPM Fusion, Terra and `autoremove`,
+  and checks hand-installed RPMs against upstream releases.
 - **Ubuntu (APT + Launchpad PPA)** and **Debian (APT + Extrepo)**: read local
   APT indexes, list deb822/`.list` repositories, resolve dependency previews,
-  and search community PPAs (Ubuntu) or Debian's 300+ curated Extrepo external
-  repositories (Debian). Includes index refresh and `autoremove`.
-- **Arch (Pacman + AUR)**: reads configured sync databases and `/etc/pacman.conf`
-  repositories, searches the **AUR** live with votes, maintainer, out-of-date
-  status and direct PKGBUILD links, and builds with `paru`, `yay`, or built-in
-  `git` + `makepkg` (escalating via `pkexec`). Removals preview affected packages,
-  orphan cleanup lists exact orphans first, and installs/upgrades run `pacman -Syu`
-  after confirmation to prevent partial upgrades. [Arch Linux system maintenance](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported)
-- **Flatpak and AppImage**: keep their own install and update paths. AppImages
-  can be downloaded from AppImageHub or integrated from local files into
-  `~/Applications` with a desktop launcher.
+  detect sideloaded `.deb` packages and verify `.deb` updates with
+  `apt-get --simulate --no-remove`, and search community PPAs (Ubuntu) or
+  Debian's 300+ curated Extrepo external repositories (Debian). Includes deep
+  description search, index refresh and `autoremove`.
+- **Arch (Pacman + AUR)**: reads configured sync databases (with real installed
+  and download sizes) and `/etc/pacman.conf` repositories, searches the **AUR**
+  live with votes, maintainer, out-of-date status and direct PKGBUILD links,
+  batch-checks installed foreign/AUR packages for updates, and builds with
+  `paru`, `yay`, or built-in `git` + `makepkg` (escalating via `pkexec`).
+  Removals preview affected packages, orphan cleanup lists exact orphans first,
+  and installs/upgrades run `pacman -Syu` after confirmation to prevent partial
+  upgrades. [Arch Linux system maintenance](https://wiki.archlinux.org/title/System_maintenance#Partial_upgrades_are_unsupported)
+- **Flatpak, Upstream and AppImage**: live Flathub search with automatic remote
+  setup, direct upstream `.rpm`/`.deb`/`.pkg`/`.AppImage` installs, and
+  AppImageHub plus unmanaged AppImage discovery and menu integration.
 
 Brim's own update checker uses the matching release artifact for the format
 it was installed with. Checkouts follow their configured Git upstream.
