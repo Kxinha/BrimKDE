@@ -227,7 +227,10 @@ class FedoraExtraBackend(Backend):
 
     @property
     def available(self) -> bool:
-        return self.has("dnf5") and Path("/etc/fedora-release").exists()
+        return self.has("dnf5") and (
+            Path("/etc/fedora-release").exists()
+            or distro_info().id in ("fedora", "nobara", "ultramarine")
+        )
 
     def load(self) -> list[Package]:
         """Nothing up front; indexes load lazily and cache on disk on first search."""

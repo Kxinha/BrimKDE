@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -537,6 +537,12 @@ class SourcesPage(QWidget):
         backend = self.catalog.backends.get(src.backend)
         if backend is None:
             return
+        # Never run modal dialogs or call tree.clear() synchronously inside
+        # itemChanged: Qt is still inside QTreeWidgetItem::setData(), so
+        # deleting the item here causes a use-after-free SIGSEGV on return.
+        QTimer.singleShot(0, lambda b=backend, s=src, w=wanted: self._apply_source_toggle(b, s, w))
+
+    def _apply_source_toggle(self, backend, src, wanted: bool) -> None:
         try:
             cmd = backend.set_source_enabled(src.key, wanted)
         except NotImplementedError as exc:

@@ -1,5 +1,5 @@
 pkgname=brim
-pkgver=1.2.0
+pkgver=1.2.1
 pkgrel=1
 pkgdesc='Graphical package manager for Linux desktops'
 arch=('any')

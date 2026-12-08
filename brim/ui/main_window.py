@@ -518,7 +518,7 @@ class MainWindow(QMainWindow):
         self._runner = CommandRunner(cmd, needs_root, self)
         dialog.attach(self._runner)
         dialog.exec()
-        self.sources.reload()
+        QTimer.singleShot(0, self.sources.reload)
         self.reload()
 
     def install_local_file(self) -> None:
