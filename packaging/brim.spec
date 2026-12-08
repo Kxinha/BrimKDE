@@ -2,12 +2,12 @@
 %global appdir  %{_prefix}/lib/%{appname}
 
 Name:           brim
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Graphical package manager for Linux desktops
 
 License:        GPL-3.0-or-later
-URL:            https://github.com/Kxinha/Brim-KDE-Fedora-Package
+URL:            https://github.com/Kxinha/BrimKDE
 Source0:        %{name}-%{version}.tar.gz
 
 BuildArch:      noarch
@@ -52,6 +52,18 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{appname}.desktop
 %{_datadir}/icons/hicolor/scalable/apps/%{appname}.svg
 
 %changelog
+* Tue Dec 08 2026 Kxinha <kxinha@users.noreply.github.com> - 1.2.0-1
+- Universal out-of-supply-chain package detection across Fedora (.rpm), Ubuntu
+  and Debian (.deb), Arch (.pkg.tar.zst / AUR), and unmanaged AppImages, plus
+  automatic scanning of downloaded installers in ~/Downloads and verified
+  upstream updates (GitHub with rate-limit-free fallback, GitLab, Codeberg)
+- Richer Fedora and universal search: searchable RPM Fusion & Terra (Fyra Labs)
+  before enabling, improved Fedora-chroot-aware COPR search, live Flathub API v2
+  search, direct Upstream release search (including owner/repo), multi-word
+  matching, and a Search Options filter popover
+- Freely resizable table columns, click-to-sort on Size (largest first) and
+  every column header, and real package sizes loaded for all Pacman packages
+
 * Mon Nov 30 2026 Kxinha <kxinha@users.noreply.github.com> - 1.1.0-1
 - Universal multi-distro support: DNF5+COPR (Fedora), APT+PPA (Ubuntu),
   APT+Extrepo (Debian), Pacman+AUR (Arch), plus Flatpak and AppImage

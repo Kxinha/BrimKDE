@@ -2,7 +2,7 @@
 # Standalone release installer, including when piped to bash.
 set -euo pipefail
 
-repo=Kxinha/Brim-KDE-Fedora-Package
+repo=Kxinha/BrimKDE
 method=auto
 version=
 uninstall=false

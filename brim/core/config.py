@@ -19,10 +19,12 @@ DEFAULTS: dict = {
         "dnf": True,
         "apt": True,
         "pacman": True,
+        "fedora_extra": True,
         "copr": True,
         "aur": True,
         "ppa": True,
         "extrepo": True,
+        "upstream": True,
         "flatpak": True,
         "appimage": True,
     },
@@ -38,10 +40,21 @@ DEFAULTS: dict = {
     "self_update_interval_hours": 24,
     "self_update_notify": True,
     "confirm_transactions": True,
-    # Hand installed RPMs have no repo watching them, so Brim checks upstream.
+    # Hand installed packages (.rpm, .deb, .pkg.tar.zst, unmanaged AppImages)
+    # have no repo watching them, so Brim checks upstream across every distro.
     "check_sideloaded": True,
+    "scan_downloads": True,
     "sideload_map": {},
-    # Table layout: widths and hidden columns, keyed by column index.
+    # Search options persisted across sessions.
+    "search_options": {
+        "descriptions": True,
+        "deep": True,
+        "remote": True,
+        "exact_name": False,
+        "hide_dev": False,
+        "hide_i686": False,
+    },
+    # Table layout: widths, order, and hidden columns, keyed by column index.
     "columns": {},
 }
 
@@ -62,7 +75,12 @@ class Config:
             stored = json.loads(CONFIG_FILE.read_text())
             for key, value in stored.items():
                 if key in DEFAULTS and isinstance(value, type(DEFAULTS[key])):
-                    self._data[key] = value
+                    if isinstance(DEFAULTS[key], dict) and key in ("backends", "search_options"):
+                        merged = dict(DEFAULTS[key])
+                        merged.update(value)
+                        self._data[key] = merged
+                    else:
+                        self._data[key] = value
         except Exception:
             pass
 
@@ -76,6 +94,16 @@ class Config:
     def set(self, key: str, value) -> None:
         self._data[key] = value
         self.save()
+
+    def search_options(self) -> dict:
+        merged = dict(DEFAULTS["search_options"])
+        merged.update(self.get("search_options", {}) or {})
+        return merged
+
+    def set_search_option(self, key: str, value: bool) -> None:
+        opts = self.search_options()
+        opts[key] = bool(value)
+        self.set("search_options", opts)
 
     def backend_enabled(self, backend_id: str) -> bool:
         return bool(self.get("backends", {}).get(backend_id, True))

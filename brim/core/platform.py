@@ -44,6 +44,7 @@ class DistroInfo:
     native: str | None
     community: str | None
     desktop: str
+    version_id: str = ""
 
 
 def detect_desktop() -> str:
@@ -66,7 +67,10 @@ def distro_info(os_release: Path | None = None) -> DistroInfo:
     try:
         for line in os_release.read_text(encoding="utf-8").splitlines():
             key, _, value = line.partition("=")
-            if key in {"ID", "ID_LIKE", "PRETTY_NAME", "NAME", "VERSION_CODENAME", "UBUNTU_CODENAME"}:
+            if key in {
+                "ID", "ID_LIKE", "PRETTY_NAME", "NAME",
+                "VERSION_CODENAME", "UBUNTU_CODENAME", "VERSION_ID",
+            }:
                 identity[key] = " ".join(shlex.split(value, comments=True))
     except (OSError, ValueError):
         pass
@@ -75,6 +79,7 @@ def distro_info(os_release: Path | None = None) -> DistroInfo:
     id_like = tuple(tok.lower() for tok in identity.get("ID_LIKE", "").split() if tok)
     pretty = identity.get("PRETTY_NAME") or identity.get("NAME") or (distro_id.title() if distro_id else "Linux")
     codename = (identity.get("UBUNTU_CODENAME") or identity.get("VERSION_CODENAME") or "").lower()
+    version_id = identity.get("VERSION_ID", "").strip()
 
     native: str | None = None
     # OSTree releases need a deployment-aware manager such as rpm-ostree.
@@ -103,6 +108,7 @@ def distro_info(os_release: Path | None = None) -> DistroInfo:
         native=native,
         community=community,
         desktop=detect_desktop(),
+        version_id=version_id,
     )
 
 

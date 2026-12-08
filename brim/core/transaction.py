@@ -77,8 +77,18 @@ class TransactionRunner(QThread):
             self.step.emit(f"{self.action.title()} via {backend.label}: {names}")
 
             try:
-                if source == "appimage":
-                    ok = self._run_appimage(backend, pkgs)
+                if any(p.extra.get("local_file") for p in pkgs) and self.action in (
+                    Action.INSTALL,
+                    Action.UPGRADE,
+                ):
+                    ok = self._run_local_packages(backend, pkgs)
+                elif source == "upstream":
+                    ok = self._run_upstream(backend, pkgs)
+                elif source == "appimage":
+                    if self.action == Action.UPGRADE and any(p.extra.get("sideload") for p in pkgs):
+                        ok = self._run_sideload(backend, pkgs)
+                    else:
+                        ok = self._run_appimage(backend, pkgs)
                 elif source == "aur":
                     ok = self._run_aur(backend, pkgs)
                 elif self.action == Action.UPGRADE and any(
@@ -145,60 +155,269 @@ class TransactionRunner(QThread):
             self.line.emit(f"exited with status {code}")
         return code == 0
 
-    def _run_sideload(self, backend: Backend, pkgs: list[Package]) -> bool:
-        """Update a hand installed RPM from its upstream release.
+    def _install_verified_files(self, fmt: str, files: list[Path]) -> bool:
+        """Install downloaded or local package files with verification per format."""
+        if not files:
+            return True
+        if fmt == "rpm":
+            dnf = self.backends.get("dnf")
+            verified: list[str] = []
+            ok = True
+            for target in files:
+                if dnf is not None and hasattr(dnf, "verify_local_rpm"):
+                    self.line.emit(f"  verifying {target.name} with libdnf5")
+                    preview = dnf.verify_local_rpm(str(target))
+                    if preview.problems:
+                        for problem in preview.problems:
+                            self.line.emit(f"  REFUSED: {problem}")
+                        self.line.emit("  Skipping this package. Nothing was installed for it.")
+                        ok = False
+                        continue
+                    changes = preview.install + preview.upgrade
+                    if changes:
+                        self.line.emit(
+                            "  clean: " + ", ".join(f"{i.name} {i.version}" for i in changes[:6])
+                        )
+                verified.append(str(target))
+            if not verified:
+                return False
+            cmd = ["dnf5", "install", "-y", *verified]
+            if os.geteuid() != 0:
+                if not shutil.which("pkexec"):
+                    self.line.emit("pkexec not found, cannot escalate")
+                    return False
+                cmd = ["pkexec", *cmd]
+            return self._stream(cmd) and ok
 
-        Downloaded first, resolved second, installed only if that came back
-        clean. An upstream build that wants to remove half the system gets
-        reported rather than run.
+        if fmt == "deb":
+            apt = self.backends.get("apt")
+            verified_paths: list[Path] = []
+            ok = True
+            for target in files:
+                if apt is not None and hasattr(apt, "verify_local_deb"):
+                    self.line.emit(f"  verifying {target.name} with apt-get --simulate")
+                    preview = apt.verify_local_deb(str(target))
+                    if preview.problems:
+                        for problem in preview.problems:
+                            self.line.emit(f"  REFUSED: {problem}")
+                        self.line.emit("  Skipping this package. Nothing was installed for it.")
+                        ok = False
+                        continue
+                    changes = preview.install + preview.upgrade
+                    if changes:
+                        self.line.emit(
+                            "  clean: " + ", ".join(f"{i.name} {i.version}" for i in changes[:6])
+                        )
+                verified_paths.append(target)
+            if not verified_paths:
+                return False
+            with tempfile.TemporaryDirectory(prefix="brim-deb-") as temp:
+                # World-traversable dir so APT's _apt sandbox can read the .deb files.
+                os.chmod(temp, 0o755)
+                staged_files: list[str] = []
+                for src in verified_paths:
+                    dest = Path(temp) / src.name
+                    shutil.copy2(src, dest)
+                    os.chmod(dest, 0o644)
+                    staged_files.append(str(dest))
+                cmd = [
+                    "apt-get", "install", "-y",
+                    "-o", "Dpkg::Options::=--force-confdef",
+                    "-o", "Dpkg::Options::=--force-confold",
+                    "--no-remove",
+                    *staged_files,
+                ]
+                if os.geteuid() != 0:
+                    if not shutil.which("pkexec"):
+                        self.line.emit("pkexec not found, cannot escalate")
+                        return False
+                    cmd = ["pkexec", *cmd]
+                return self._stream(cmd) and ok
+
+        if fmt == "pacman":
+            cmd = ["pacman", "-U", "--noconfirm", *(str(f) for f in files)]
+            if os.geteuid() != 0:
+                if not shutil.which("pkexec"):
+                    self.line.emit("pkexec not found, cannot escalate")
+                    return False
+                cmd = ["pkexec", *cmd]
+            return self._stream(cmd)
+
+        if fmt == "appimage":
+            app_backend = self.backends.get("appimage")
+            if not isinstance(app_backend, AppImageBackend):
+                app_backend = AppImageBackend()
+            APPS_DIR.mkdir(parents=True, exist_ok=True)
+            for src in files:
+                dest = APPS_DIR / src.name
+                if src.resolve() != dest.resolve():
+                    shutil.copy2(src, dest)
+                os.chmod(dest, 0o755)
+                pretty = src.stem.split("-")[0].replace("_", " ").strip() or src.stem
+                pkg = Package(
+                    key=_slug(src.stem),
+                    name=pretty,
+                    version=src.name,
+                    summary=f"AppImage ({src.name})",
+                    source="appimage",
+                    origin="upstream",
+                    state=State.INSTALLED,
+                )
+                app_backend.record_install(pkg, dest, src.name)
+                entry = app_backend.desktop_entry(pkg, dest)
+                self.line.emit(f"Installed {dest}")
+                self.line.emit(f"Desktop entry {entry}")
+            return True
+
+        self.line.emit(f"Unsupported package format: {fmt}")
+        return False
+
+    def _run_local_packages(self, backend: Backend, pkgs: list[Package]) -> bool:
+        """Install or upgrade from downloaded local installer files."""
+        local_pkgs = [p for p in pkgs if p.extra.get("local_file")]
+        plain = [p for p in pkgs if not p.extra.get("local_file")]
+
+        by_fmt: dict[str, list[Path]] = {}
+        ok = True
+        for pkg in local_pkgs:
+            path = Path(str(pkg.extra["local_file"]))
+            if not path.exists():
+                self.line.emit(f"Local file no longer exists: {path}")
+                ok = False
+                continue
+            fmt = pkg.extra.get("pkg_format", "")
+            if not fmt:
+                low = path.name.lower()
+                fmt = (
+                    "rpm" if low.endswith(".rpm")
+                    else "deb" if low.endswith(".deb")
+                    else "appimage" if low.endswith(".appimage")
+                    else "pacman"
+                )
+            by_fmt.setdefault(fmt, []).append(path)
+
+        for fmt, paths in by_fmt.items():
+            ok = self._install_verified_files(fmt, paths) and ok
+
+        if plain:
+            if backend.id == "appimage":
+                ok = self._run_appimage(backend, plain) and ok
+            else:
+                ok = self._run_command(backend, plain) and ok
+        return ok
+
+    def _run_upstream(self, backend: Backend, pkgs: list[Package]) -> bool:
+        """Download, verify and install direct upstream .rpm/.deb/.pkg/.AppImage releases."""
+        cache = Path.home() / ".cache/brim/sideload"
+        cache.mkdir(parents=True, exist_ok=True)
+        ok = True
+        downloaded: dict[str, list[Path]] = {}
+        cleanup: list[Path] = []
+
+        for pkg in pkgs:
+            if self._cancelled:
+                return False
+            self.line.emit(f"Resolving latest upstream release for {pkg.name}")
+            try:
+                ver, fmt, asset_name, asset_url = backend.resolve_asset(pkg)
+            except Exception as exc:
+                self.line.emit(f"  could not resolve release: {exc}")
+                ok = False
+                continue
+            self.line.emit(f"  found {asset_name} ({ver})")
+            target = cache / asset_name
+            try:
+                self._download(asset_url, target)
+            except Exception as exc:
+                self.line.emit(f"  download failed: {exc}")
+                ok = False
+                continue
+            downloaded.setdefault(fmt, []).append(target)
+            cleanup.append(target)
+
+        for fmt, paths in downloaded.items():
+            ok = self._install_verified_files(fmt, paths) and ok
+
+        for path in cleanup:
+            path.unlink(missing_ok=True)
+        return ok
+
+    def _run_sideload(self, backend: Backend, pkgs: list[Package]) -> bool:
+        """Update out-of-supply-chain installed packages (.rpm, .deb, .pkg, AUR, AppImage).
+
+        Downloaded first, verified second, installed only if resolution came back clean.
         """
         cache = Path.home() / ".cache/brim/sideload"
         cache.mkdir(parents=True, exist_ok=True)
         plain = [p for p in pkgs if not p.extra.get("sideload")]
         side = [p for p in pkgs if p.extra.get("sideload")]
 
+        aur_pkgs = [p for p in side if p.extra["sideload"].get("kind") == "aur"]
+        direct_pkgs = [p for p in side if p.extra["sideload"].get("kind") != "aur"]
+
         ok = True
-        files: list[str] = []
-        for pkg in side:
+        if aur_pkgs:
+            aur_backend = self.backends.get("aur")
+            if aur_backend is not None:
+                ok = self._run_aur(aur_backend, aur_pkgs) and ok
+            else:
+                self.line.emit("AUR backend is not enabled; cannot rebuild AUR updates.")
+                ok = False
+
+        by_fmt: dict[str, list[Path]] = {}
+        cleanup: list[Path] = []
+        for pkg in direct_pkgs:
             info = pkg.extra["sideload"]
+            asset_url = info.get("asset_url") or info.get("rpm_url") or ""
+            asset_name = info.get("asset_name") or info.get("rpm_name") or ""
+            fmt = info.get("pkg_format") or (
+                "rpm" if backend.id == "dnf"
+                else "deb" if backend.id == "apt"
+                else "pacman" if backend.id == "pacman"
+                else "appimage"
+            )
             self.line.emit(
                 f"{pkg.name}: {pkg.installed_version} to {pkg.version} "
-                f"from {info['forge']}"
+                f"from {info.get('forge', 'upstream')}"
             )
-            target = cache / info["rpm_name"]
+            if not asset_url or not asset_name:
+                self.line.emit("  no downloadable package asset recorded for this update")
+                ok = False
+                continue
+            target = cache / asset_name
             try:
-                self._download(info["rpm_url"], target)
+                self._download(asset_url, target)
             except Exception as exc:
                 self.line.emit(f"  download failed: {exc}")
                 ok = False
                 continue
 
-            self.line.emit(f"  verifying {target.name} before touching anything")
-            preview = backend.verify_local_rpm(str(target))
-            if preview.problems:
-                for problem in preview.problems:
-                    self.line.emit(f"  REFUSED: {problem}")
-                self.line.emit(
-                    "  Skipping this one. Nothing was installed for it."
-                )
+            if fmt == "appimage":
+                # Swap AppImage directly and retire old file.
+                app_backend = self.backends.get("appimage")
+                if not isinstance(app_backend, AppImageBackend):
+                    app_backend = AppImageBackend()
+                APPS_DIR.mkdir(parents=True, exist_ok=True)
+                dest = APPS_DIR / asset_name
+                shutil.copy2(target, dest)
+                os.chmod(dest, 0o755)
+                old_path = Path(pkg.extra.get("path", "")) if pkg.extra.get("path") else None
+                app_backend.record_install(pkg, dest, pkg.version)
+                app_backend.desktop_entry(pkg, dest)
+                if old_path and old_path.exists() and old_path.resolve() != dest.resolve():
+                    old_path.unlink(missing_ok=True)
+                    self.line.emit(f"  removed old {old_path.name}")
+                self.line.emit(f"  updated {dest}")
                 target.unlink(missing_ok=True)
-                ok = False
-                continue
+            else:
+                by_fmt.setdefault(fmt, []).append(target)
+                cleanup.append(target)
 
-            changes = preview.install + preview.upgrade
-            self.line.emit(
-                "  clean: "
-                + ", ".join(f"{i.name} {i.version}" for i in changes[:6])
-            )
-            files.append(str(target))
+        for fmt, paths in by_fmt.items():
+            ok = self._install_verified_files(fmt, paths) and ok
 
-        if files:
-            cmd = ["dnf5", "install", "-y", *files]
-            if os.geteuid() != 0:
-                cmd = ["pkexec", *cmd]
-            ok = self._stream(cmd) and ok
-            for path in files:
-                Path(path).unlink(missing_ok=True)
+        for path in cleanup:
+            path.unlink(missing_ok=True)
 
         if plain:
             ok = self._run_command(backend, plain) and ok
@@ -501,9 +720,18 @@ class LocalFileRunner(QThread):
         self.finished_ok.emit(ok, f"Installed {self.path.name}" if ok else "RPM install failed")
 
     def _install_deb(self) -> None:
-        if "apt" not in self.backends:
+        apt = self.backends.get("apt")
+        if apt is None:
             self.finished_ok.emit(False, "DEB packages require an APT system.")
             return
+        if hasattr(apt, "verify_local_deb"):
+            self.step.emit(f"Verifying {self.path.name}")
+            preview = apt.verify_local_deb(str(self.path))
+            if preview.problems:
+                for problem in preview.problems:
+                    self.line.emit(f"REFUSED: {problem}")
+                self.finished_ok.emit(False, "Package verification failed. Nothing was installed.")
+                return
         self.step.emit(f"Installing {self.path.name} via APT")
         with tempfile.TemporaryDirectory(prefix="brim-local-deb-") as temp:
             # Copy into a world-traversable dir so APT's _apt sandbox can read it cleanly.
@@ -516,6 +744,7 @@ class LocalFileRunner(QThread):
                     "apt-get", "install", "-y",
                     "-o", "Dpkg::Options::=--force-confdef",
                     "-o", "Dpkg::Options::=--force-confold",
+                    "--no-remove",
                     str(staged),
                 ]
             )

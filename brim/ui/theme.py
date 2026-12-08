@@ -19,11 +19,13 @@ SOURCE_ICONS = {
     "dnf": "package-x-generic",
     "apt": "package-x-generic",
     "pacman": "package-x-generic",
+    "fedora_extra": "folder-remote",
     "copr": "applications-development",
     "aur": "applications-development",
     "ppa": "applications-development",
     "extrepo": "applications-development",
     "flatpak": "flatpak",
+    "upstream": "download",
     "appimage": "application-x-executable",
 }
 
@@ -31,25 +33,29 @@ SOURCE_LABELS = {
     "dnf": "DNF",
     "apt": "APT",
     "pacman": "Pacman",
+    "fedora_extra": "Fusion & Terra",
     "copr": "COPR",
     "aur": "AUR",
     "ppa": "PPA",
     "extrepo": "Extrepo",
     "flatpak": "Flatpak",
+    "upstream": "Upstream",
     "appimage": "AppImage",
 }
 
-COMMUNITY_SOURCES = frozenset({"copr", "aur", "ppa", "extrepo"})
+COMMUNITY_SOURCES = frozenset({"copr", "aur", "ppa", "extrepo", "fedora_extra", "upstream"})
 
 SOURCE_DESCRIPTIONS = {
     "dnf": "Official & configured RPM repositories via DNF5",
     "apt": "Official & configured DEB repositories via APT",
     "pacman": "Official Arch sync repositories via Pacman",
+    "fedora_extra": "RPM Fusion (Free/Nonfree) & Terra (Fyra Labs) native RPMs — auto-enables on install",
     "copr": "Fedora community builds (unreviewed — inspect before installing)",
     "aur": "Arch User Repository community PKGBUILDs (unreviewed — inspect before building)",
     "ppa": "Ubuntu Launchpad community PPAs (unreviewed — check the maintainer)",
     "extrepo": "Debian Extrepo curated third-party APT repositories (signed upstream repos)",
-    "flatpak": "Sandboxed desktop apps from Flathub and configured Flatpak remotes",
+    "flatpak": "Sandboxed desktop apps from Flathub (live search) and configured Flatpak remotes",
+    "upstream": "Direct upstream .rpm / .deb / .pkg / .AppImage releases (supports owner/repo search)",
     "appimage": "Portable single-file upstream apps saved to ~/Applications",
 }
 
@@ -58,11 +64,13 @@ SOURCE_HUES = {
     "dnf": 210,
     "apt": 345,
     "pacman": 200,
+    "fedora_extra": 185,
     "copr": 280,
     "aur": 265,
     "ppa": 25,
     "extrepo": 315,
     "flatpak": 145,
+    "upstream": 165,
     "appimage": 35,
 }
 

@@ -1,9 +1,9 @@
 pkgname=brim
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc='Graphical package manager for Linux desktops'
 arch=('any')
-url='https://github.com/Kxinha/Brim-KDE-Fedora-Package'
+url='https://github.com/Kxinha/BrimKDE'
 license=('GPL-3.0-or-later')
 depends=('python>=3.10' 'pyside6' 'qt6-svg' 'qt6-wayland' 'pacman' 'polkit' 'hicolor-icon-theme')
 optdepends=(

@@ -1,31 +1,46 @@
 """COPR backend.
 
-This is the piece no other Fedora frontend gives you: search across every
-public COPR project, not just the ones already enabled on the machine.
-A result here is an offer to enable a repo and pull a package from it.
+Searches across every public COPR project, ranks by name match and active
+Fedora chroot compatibility for this machine, supports direct owner/project
+lookup, and enables the selected repo automatically when installing.
 """
 
 from __future__ import annotations
 
 import json
+import platform
+import re
 import shlex
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from ..core.platform import distro_info
 from .base import Backend, Package, Source, State
 
 API = "https://copr.fedorainfracloud.org/api_3"
-UA = {"User-Agent": "Brim (Linux package manager)"}
-TIMEOUT = 12
-MAX_PROJECTS = 12
+UA = {"User-Agent": "Brim/1.2.0 (Linux package manager)"}
+TIMEOUT = 18
+MAX_PROJECTS = 16
+COPR_REF_RE = re.compile(r"^([a-zA-Z0-9._@-]+)/([a-zA-Z0-9._-]+)$")
 
 
 def _get(path: str, **params) -> dict:
-    url = f"{API}/{path}?{urllib.parse.urlencode(params)}"
+    qs = urllib.parse.urlencode(params)
+    url = f"{API}/{path}?{qs}" if qs else f"{API}/{path}"
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         return json.load(r)
+
+
+def _target_chroots() -> tuple[str, str]:
+    """Return (exact_fedora_chroot, rawhide_chroot) for this machine."""
+    arch = platform.machine() or "x86_64"
+    info = distro_info()
+    ver = info.version_id
+    exact = f"fedora-{ver}-{arch}" if ver.isdigit() else ""
+    rawhide = f"fedora-rawhide-{arch}"
+    return exact, rawhide
 
 
 class CoprBackend(Backend):
@@ -49,7 +64,24 @@ class CoprBackend(Backend):
         needle = f"copr:copr.fedorainfracloud.org:{owner}:{project}".lower()
         return needle in {r.lower() for r in self.enabled_repo_ids}
 
+    def _lookup_direct(self, owner: str, project: str) -> list[Package]:
+        try:
+            proj = _get("project", ownername=owner, projectname=project)
+        except Exception:
+            return []
+        if not proj or not proj.get("name"):
+            return []
+        return self._build_packages_for(proj, project, self._packages_of(proj), max_pkgs=12)
+
     def search_remote(self, query: str) -> list[Package]:
+        query = query.strip()
+        if len(query) < 2:
+            return []
+
+        direct = COPR_REF_RE.match(query)
+        if direct:
+            return self._lookup_direct(direct.group(1), direct.group(2))
+
         if len(query) < 3:
             return []
         try:
@@ -57,49 +89,125 @@ class CoprBackend(Backend):
         except Exception:
             return []
 
-        projects = data.get("items", [])[:MAX_PROJECTS]
-        if not projects:
+        items = data.get("items", []) or []
+        if not items:
             return []
+
+        exact_chroot, rawhide_chroot = _target_chroots()
+        low = query.lower()
+        norm = re.sub(r"[-_\s]+", "", low)
+
+        def rank_project(proj: dict) -> tuple:
+            owner = (proj.get("ownername") or "").lower()
+            name = (proj.get("name") or "").lower()
+            name_norm = re.sub(r"[-_\s]+", "", name)
+            chroots = set((proj.get("chroot_repos") or {}).keys())
+            enabled = self._is_enabled(owner, name)
+
+            if name == low or name_norm == norm:
+                name_rank = 0
+            elif name.startswith(low) or name_norm.startswith(norm):
+                name_rank = 1
+            elif low in name or norm in name_norm:
+                name_rank = 2
+            elif low in owner:
+                name_rank = 3
+            else:
+                name_rank = 4
+
+            if exact_chroot and exact_chroot in chroots:
+                chroot_rank = 0
+            elif rawhide_chroot in chroots:
+                chroot_rank = 1
+            elif any(c.startswith("fedora-") for c in chroots):
+                chroot_rank = 2
+            else:
+                chroot_rank = 3
+
+            return (
+                0 if enabled else 1,
+                chroot_rank,
+                name_rank,
+                -len(chroots),
+                name,
+            )
+
+        items.sort(key=rank_project)
+        projects = items[:MAX_PROJECTS]
 
         out: list[Package] = []
         with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = {
-                pool.submit(self._packages_of, p): p for p in projects
-            }
-            for fut in as_completed(futures, timeout=TIMEOUT + 4):
+            futures = {pool.submit(self._packages_of, p): p for p in projects}
+            for fut in as_completed(futures, timeout=TIMEOUT + 6):
                 proj = futures[fut]
-                owner = proj.get("ownername", "")
-                name = proj.get("name", "")
-                desc = (proj.get("description") or "").strip().replace("\n", " ")
                 try:
                     names = fut.result()
                 except Exception:
                     names = []
+                out.extend(self._build_packages_for(proj, query, names, max_pkgs=5))
 
-                enabled = self._is_enabled(owner, name)
-                hits = [n for n in names if query.lower() in n.lower()] or names[:1]
-                for pkg_name in hits[:4]:
-                    out.append(
-                        Package(
-                            key=f"{owner}/{name}#{pkg_name}",
-                            name=pkg_name,
-                            version="copr build",
-                            summary=desc[:160] or f"From COPR {owner}/{name}",
-                            source=self.id,
-                            origin=f"{owner}/{name}",
-                            state=State.AVAILABLE,
-                            description=desc,
-                            url=f"https://copr.fedorainfracloud.org/coprs/{owner}/{name}/",
-                            extra={
-                                "owner": owner,
-                                "project": name,
-                                "pkg": pkg_name,
-                                "repo_enabled": enabled,
-                            },
-                        )
-                    )
-        out.sort(key=lambda p: (not p.extra.get("repo_enabled"), p.name.lower()))
-        return out
+        out.sort(
+            key=lambda p: (
+                not p.extra.get("repo_enabled"),
+                not p.extra.get("fedora_match"),
+                0 if p.name.lower() == low else 1 if low in p.name.lower() else 2,
+                p.name.lower(),
+            )
+        )
+        return out[:50]
+
+    def _build_packages_for(
+        self, proj: dict, query: str, names: list[str], max_pkgs: int = 4
+    ) -> list[Package]:
+        owner = proj.get("ownername", "")
+        name = proj.get("name", "")
+        desc = (proj.get("description") or "").strip().replace("\n", " ")
+        chroots = sorted((proj.get("chroot_repos") or {}).keys())
+        exact_chroot, rawhide_chroot = _target_chroots()
+        fedora_match = (exact_chroot in chroots) if exact_chroot else (rawhide_chroot in chroots)
+        fedora_chroots = [c for c in chroots if c.startswith("fedora-")]
+        enabled = self._is_enabled(owner, name)
+
+        low = query.lower()
+        hits = [n for n in names if low in n.lower()] or names[:2]
+        if not hits:
+            return []
+
+        chroot_note = ""
+        if fedora_match and exact_chroot:
+            chroot_note = f"Builds for {exact_chroot}"
+        elif fedora_chroots:
+            chroot_note = f"Chroots: {', '.join(fedora_chroots[:3])}"
+
+        summary = desc[:160] if desc else f"From COPR {owner}/{name}"
+        full_desc = desc
+        if chroot_note:
+            full_desc = f"{full_desc}\n\n{chroot_note}".strip()
+
+        results: list[Package] = []
+        for pkg_name in hits[:max_pkgs]:
+            results.append(
+                Package(
+                    key=f"{owner}/{name}#{pkg_name}",
+                    name=pkg_name,
+                    version="copr build",
+                    summary=summary,
+                    source=self.id,
+                    origin=f"{owner}/{name}",
+                    state=State.AVAILABLE,
+                    description=full_desc,
+                    url=f"https://copr.fedorainfracloud.org/coprs/{owner}/{name}/",
+                    extra={
+                        "owner": owner,
+                        "project": name,
+                        "pkg": pkg_name,
+                        "repo_enabled": enabled,
+                        "fedora_match": fedora_match,
+                        "chroots": fedora_chroots[:8],
+                    },
+                )
+            )
+        return results
 
     @staticmethod
     def _packages_of(project: dict) -> list[str]:
@@ -109,7 +217,7 @@ class CoprBackend(Backend):
                 ownername=project.get("ownername", ""),
                 projectname=project.get("name", ""),
             )
-            return [i["name"] for i in data.get("items", [])]
+            return [i["name"] for i in data.get("items", []) if i.get("name")]
         except Exception:
             return []
 

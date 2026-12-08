@@ -67,6 +67,8 @@ class DetailsPane(QWidget):
     install_requested = Signal(object)
     remove_requested = Signal(object)
     upgrade_requested = Signal(object)
+    track_upstream_requested = Signal(object)
+    integrate_appimage_requested = Signal(object)
 
     def __init__(self, catalog=None, parent=None) -> None:
         super().__init__(parent)
@@ -120,7 +122,13 @@ class DetailsPane(QWidget):
         self.btn_files = QPushButton("Files")
         self.btn_files.setIcon(theme.icon("document-open"))
         self.btn_files.setToolTip("Inspect every file installed on disk by this package")
-        for btn in (self.btn_primary, self.btn_secondary, self.btn_files):
+        self.btn_track = QPushButton("Track upstream")
+        self.btn_track.setIcon(theme.icon("bookmarks"))
+        self.btn_track.setToolTip("Point this external package at a GitHub, GitLab or Codeberg repository for updates")
+        self.btn_integrate = QPushButton("Integrate")
+        self.btn_integrate.setIcon(theme.icon("download"))
+        self.btn_integrate.setToolTip("Add this standalone AppImage to your application menu and manage it in Brim")
+        for btn in (self.btn_primary, self.btn_secondary, self.btn_files, self.btn_track, self.btn_integrate):
             btn.setMinimumHeight(32)
             actions.addWidget(btn)
         root.addLayout(actions)
@@ -128,7 +136,17 @@ class DetailsPane(QWidget):
         self.btn_primary.clicked.connect(self._primary)
         self.btn_secondary.clicked.connect(self._secondary)
         self.btn_files.clicked.connect(self._show_files)
+        self.btn_track.clicked.connect(self._track_upstream)
+        self.btn_integrate.clicked.connect(self._integrate_appimage)
         self.set_package(None)
+
+    def _track_upstream(self) -> None:
+        if self._pkg:
+            self.track_upstream_requested.emit(self._pkg)
+
+    def _integrate_appimage(self) -> None:
+        if self._pkg:
+            self.integrate_appimage_requested.emit(self._pkg)
 
     def _primary(self) -> None:
         if not self._pkg:
@@ -162,6 +180,8 @@ class DetailsPane(QWidget):
             self.btn_primary.setEnabled(False)
             self.btn_secondary.setEnabled(False)
             self.btn_files.setVisible(False)
+            self.btn_track.setVisible(False)
+            self.btn_integrate.setVisible(False)
             return
 
         self.title.setText(pkg.name)
@@ -199,8 +219,19 @@ class DetailsPane(QWidget):
                 self.btn_primary.setEnabled(bool(installable))
             self.btn_secondary.setEnabled(pkg.installed)
 
-        can_inspect = pkg.installed and pkg.source in ("dnf", "apt", "pacman", "appimage")
+        can_inspect = (
+            pkg.installed
+            and not pkg.extra.get("local_installer")
+            and pkg.source in ("dnf", "apt", "pacman", "appimage")
+        )
         self.btn_files.setVisible(can_inspect)
+        is_ext_installed = bool(
+            pkg.installed
+            and pkg.extra.get("sideloaded")
+            and not pkg.extra.get("local_installer")
+        )
+        self.btn_track.setVisible(is_ext_installed)
+        self.btn_integrate.setVisible(bool(pkg.extra.get("unmanaged_appimage")))
 
     def _load_details(self, pkg: Package) -> None:
         if self._catalog is None:
@@ -255,6 +286,15 @@ class DetailsPane(QWidget):
             chips.append(f'<span style="color:{col.name()};font-weight:600;">Community</span>')
         elif pkg.source == "flatpak":
             chips.append('<span style="opacity:0.75;">Sandboxed</span>')
+        if pkg.extra.get("verified"):
+            col = theme.state_color("installed")
+            chips.append(f'<span style="color:{col.name()};font-weight:600;">Verified</span>')
+        if pkg.extra.get("local_installer"):
+            col = theme.state_color("upgradable")
+            chips.append(f'<span style="color:{col.name()};font-weight:600;">Local installer</span>')
+        elif pkg.extra.get("sideloaded") and pkg.installed:
+            col = theme.state_color("upgradable")
+            chips.append(f'<span style="color:{col.name()};font-weight:600;">External (outside repos)</span>')
         if pkg.extra.get("out_of_date"):
             col = theme.state_color("upgradable")
             chips.append(f'<span style="color:{col.name()};font-weight:600;">Flagged out of date</span>')
@@ -262,6 +302,8 @@ class DetailsPane(QWidget):
             chips.append('<span style="opacity:0.75;">no automatic download</span>')
         if pkg.source == "copr" and not pkg.extra.get("repo_enabled", True):
             chips.append('<span style="opacity:0.75;">repo not enabled yet</span>')
+        if pkg.source == "fedora_extra":
+            chips.append('<span style="opacity:0.75;">auto-enables repo</span>')
         return " &nbsp;&middot;&nbsp; ".join(chips)
 
     @staticmethod
@@ -325,6 +367,10 @@ class DetailsPane(QWidget):
             row("Source RPM", f"<code>{escape(info['source_rpm'])}</code>")
         if pkg.extra.get("path"):
             row("Path", escape(str(pkg.extra["path"])))
+        sideload_info = pkg.extra.get("sideload")
+        if isinstance(sideload_info, dict) and sideload_info.get("release_url"):
+            rel_u = sideload_info["release_url"]
+            row("Upstream release", f'<a href="{escape(rel_u)}">{escape(rel_u)}</a>')
         if pkg.extra.get("match_reason"):
             row("Matched because it", escape(str(pkg.extra["match_reason"])))
 

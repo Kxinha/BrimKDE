@@ -33,6 +33,7 @@ class SettingsPage(QWidget):
     backends_changed = Signal()
     update_available = Signal(bool, str)
     update_mode_changed = Signal()
+    check_sideload_requested = Signal()
 
     def __init__(self, catalog, config, parent=None) -> None:
         super().__init__(parent)
@@ -58,8 +59,7 @@ class SettingsPage(QWidget):
         layout.addWidget(self._build_sources())
         layout.addWidget(self._build_window())
         layout.addWidget(self._build_updates())
-        if "dnf" in self.catalog.backends:
-            layout.addWidget(self._build_sideload())
+        layout.addWidget(self._build_sideload())
         layout.addWidget(self._build_self_update())
         layout.addStretch(1)
 
@@ -171,31 +171,55 @@ class SettingsPage(QWidget):
         self.config.set("auto_apply_updates", value)
 
     def _build_sideload(self) -> QGroupBox:
-        box = QGroupBox("Packages you installed by hand")
+        box = QGroupBox("External & sideloaded packages (outside repositories)")
         layout = QVBoxLayout(box)
 
+        if "dnf" in self.catalog.backends:
+            fmt_hint = "Standalone .rpm packages and unmanaged AppImages"
+            guard_text = (
+                "Kernel modules and anything held back by excludepkgs in dnf.conf "
+                "are never touched. RPMs are verified with libdnf5 before installing."
+            )
+        elif "apt" in self.catalog.backends:
+            fmt_hint = "Standalone .deb packages and unmanaged AppImages"
+            guard_text = (
+                "Kernel packages are never touched. DEBs are verified with "
+                "apt-get --simulate --no-remove before installing."
+            )
+        elif "pacman" in self.catalog.backends:
+            fmt_hint = "Foreign/local .pkg.tar.zst packages, AUR builds and unmanaged AppImages"
+            guard_text = (
+                "Foreign packages are checked against AUR RPC v5 first, then against "
+                "their upstream project releases on GitHub, GitLab or Codeberg."
+            )
+        else:
+            fmt_hint = "Standalone packages and unmanaged AppImages"
+            guard_text = "Brim verifies packages before installing."
+
         blurb = QLabel(
-            "An RPM you installed from a downloaded file has no repository "
-            "behind it, so dnf will never offer it an update. Brim can read the "
-            "project page recorded in the package and check upstream for a newer "
-            "build, then resolve it before installing so a bad one is refused "
-            "rather than run."
+            f"{fmt_hint} have no distribution repository watching them. Brim detects "
+            "them automatically (shown under the <b>External</b> filter), checks their "
+            "upstream project releases (GitHub, GitLab, Codeberg, or vendor redirects), "
+            "and offers verified one-click updates."
         )
         blurb.setWordWrap(True)
-        blurb.setStyleSheet("opacity: 0.8;")
+        blurb.setTextFormat(Qt.TextFormat.RichText)
+        blurb.setStyleSheet("opacity: 0.85;")
         layout.addWidget(blurb)
 
-        self.chk_sideload = QCheckBox("Check them against their project releases")
+        self.chk_sideload = QCheckBox("Check external packages against their upstream releases")
         self.chk_sideload.setChecked(self.config.get("check_sideloaded"))
         self.chk_sideload.toggled.connect(
             lambda v: self.config.set("check_sideloaded", v)
         )
         layout.addWidget(self.chk_sideload)
 
-        guard = QLabel(
-            "Kernel modules and anything held back by excludepkgs in your "
-            "dnf.conf are never touched here."
-        )
+        self.chk_scan_dl = QCheckBox("Detect downloaded installers in ~/Downloads (.rpm, .deb, .pkg, .AppImage)")
+        self.chk_scan_dl.setChecked(self.config.get("scan_downloads"))
+        self.chk_scan_dl.toggled.connect(self._toggle_scan_downloads)
+        layout.addWidget(self.chk_scan_dl)
+
+        guard = QLabel(guard_text)
         guard.setWordWrap(True)
         guard.setStyleSheet("opacity: 0.65;")
         layout.addWidget(guard)
@@ -205,9 +229,19 @@ class SettingsPage(QWidget):
         self.btn_map.setIcon(theme.icon("bookmarks"))
         self.btn_map.clicked.connect(self._edit_map)
         row.addWidget(self.btn_map)
+
+        self.btn_check_ext = QPushButton("Check external packages now")
+        self.btn_check_ext.setIcon(theme.icon("view-refresh"))
+        self.btn_check_ext.clicked.connect(self.check_sideload_requested.emit)
+        row.addWidget(self.btn_check_ext)
+
         row.addStretch(1)
         layout.addLayout(row)
         return box
+
+    def _toggle_scan_downloads(self, value: bool) -> None:
+        self.config.set("scan_downloads", value)
+        self.backends_changed.emit()
 
     def _edit_map(self) -> None:
         from .sideload_dialog import SideloadMapDialog
@@ -219,6 +253,7 @@ class SettingsPage(QWidget):
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.config.set("sideload_map", dialog.mapping())
+            self.check_sideload_requested.emit()
 
     def _build_self_update(self) -> QGroupBox:
         box = QGroupBox("Brim itself")

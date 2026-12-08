@@ -34,11 +34,13 @@ GROUP_NOTES = {
     "dnf": "Repositories dnf reads on this machine",
     "apt": "Repositories configured under /etc/apt/",
     "pacman": "Repositories configured in /etc/pacman.conf",
+    "fedora_extra": "RPM Fusion & Terra (Fyra Labs) extra Fedora repos, searchable before enabling",
     "copr": "Community projects already enabled here. Search covers all of COPR.",
     "aur": "Arch User Repository community PKGBUILDs, searched live via RPC v5",
     "ppa": "Ubuntu Launchpad community PPAs, searched live via Launchpad API",
     "extrepo": "Curated external APT repositories managed by Debian Extrepo",
-    "flatpak": "Remotes flatpak reads, user and system",
+    "flatpak": "Remotes flatpak reads, user and system (plus live Flathub search)",
+    "upstream": "Direct upstream .rpm / .deb / .pkg / .AppImage releases (GitHub, GitLab, Codeberg)",
     "appimage": "Community catalog, searched over the network",
 }
 
@@ -307,6 +309,7 @@ class SourcesPage(QWidget):
             button("Add a COPR project", "applications-development", self._add_copr)
             if Path("/etc/fedora-release").exists():
                 button("Install RPM Fusion", "package-x-generic", self._add_rpmfusion)
+                button("Install Terra", "folder-remote", self._add_terra)
             button("Autoremove unused", "edit-clear", self._autoremove_dnf)
         if "apt" in backends:
             refresh = button("Refresh APT indexes", "view-refresh", self._refresh_apt)
@@ -476,7 +479,10 @@ class SourcesPage(QWidget):
             bucket = "copr" if src.key.lower().startswith("copr:") else src.backend
             grouped.setdefault(bucket, []).append(src)
 
-        order = ["dnf", "apt", "pacman", "copr", "aur", "ppa", "extrepo", "flatpak", "appimage"]
+        order = [
+            "dnf", "apt", "pacman", "fedora_extra", "copr",
+            "aur", "ppa", "extrepo", "flatpak", "upstream", "appimage",
+        ]
         for backend_id in sorted(grouped, key=lambda b: order.index(b) if b in order else 99):
             items = grouped[backend_id]
             backend = self.catalog.backends.get(backend_id)
@@ -621,4 +627,22 @@ class SourcesPage(QWidget):
             ["sh", "-c", f"dnf5 install -y {RPMFUSION}"],
             True,
             "Installing RPM Fusion",
+        )
+
+    def _add_terra(self) -> None:
+        from ..backends.fedora_extra import FedoraExtraBackend
+
+        confirm = QMessageBox.question(
+            self,
+            "Terra (Fyra Labs)",
+            "Install the Terra repository by Fyra Labs?\n\n"
+            "Terra ships hundreds of modern Linux apps and CLI tools as native "
+            "Fedora RPMs (Zed, Ghostty, Vesktop, CoolerControl, Starship, and more).",
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        self.run_command.emit(
+            FedoraExtraBackend.enable_terra_cmd(),
+            True,
+            "Installing Terra (Fyra Labs)",
         )

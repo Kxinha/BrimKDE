@@ -20,6 +20,10 @@ SRC_ARCHES = frozenset({"src", "nosrc"})
 # Preferred when the same name exists for several architectures.
 PRIMARY_ARCHES = frozenset({"x86_64", "noarch", "aarch64"})
 
+# Repo IDs reported by libdnf5 for packages installed from a standalone .rpm.
+LOCAL_REPO_IDS = frozenset({"@commandline", "", "unknown", "<unknown>", "(none)", "@System", "@Local"})
+SYSTEM_SKIP_PREFIXES = ("kmod-", "akmod-", "kernel-", "gpg-pubkey")
+
 
 class DnfBackend(Backend):
     id = "dnf"
@@ -78,6 +82,20 @@ class DnfBackend(Backend):
         except Exception:
             pass
 
+        qa = libdnf5.rpm.PackageQuery(base)
+        qa.filter_available()
+        qa.filter_latest_evr(1)
+        available_pkgs: list[object] = []
+        avail_keys: set[tuple[str, str]] = set()
+        avail_names: set[str] = set()
+        for p in qa:
+            if p.get_arch() in SRC_ARCHES:
+                continue
+            kt = (p.get_name(), p.get_arch())
+            avail_keys.add(kt)
+            avail_names.add(kt[0])
+            available_pkgs.append(p)
+
         out: list[Package] = []
         seen: set[tuple[str, str]] = set()
 
@@ -86,6 +104,18 @@ class DnfBackend(Backend):
             up = upgrades.get((name, arch))
             state = State.UPGRADABLE if up else State.INSTALLED
             newest = up.get_evr() if up else p.get_evr()
+            from_repo = (up.get_repo_id() if up else p.get_from_repo_id()) or ""
+            is_local_repo = from_repo in LOCAL_REPO_IDS
+            missing_from_repos = (name not in avail_names) and not name.startswith(SYSTEM_SKIP_PREFIXES)
+            is_sideloaded = (is_local_repo or missing_from_repos) and not name.startswith(SYSTEM_SKIP_PREFIXES)
+            display_origin = "local (.rpm)" if is_local_repo else (from_repo or "unknown")
+            extra: dict = {}
+            if len(versions.get((name, arch), [])) > 1:
+                extra["installed_versions"] = sorted(versions[(name, arch)])
+            if is_sideloaded:
+                extra["sideloaded"] = True
+                if from_repo and from_repo not in LOCAL_REPO_IDS:
+                    extra["original_repo"] = from_repo
             out.append(
                 Package(
                     key=f"{name}.{arch}",
@@ -94,28 +124,19 @@ class DnfBackend(Backend):
                     installed_version=p.get_evr(),
                     summary=p.get_summary() or "",
                     source=self.id,
-                    origin=(up.get_repo_id() if up else p.get_from_repo_id()) or "unknown",
+                    origin=display_origin,
                     state=state,
                     arch=arch,
                     size=p.get_install_size(),
                     license=p.get_license() or "",
                     url=p.get_url() or "",
                     description=p.get_description() or "",
-                    extra=(
-                        {"installed_versions": sorted(versions[(name, arch)])}
-                        if len(versions.get((name, arch), [])) > 1
-                        else {}
-                    ),
+                    extra=extra,
                 )
             )
             seen.add((name, arch))
 
-        qa = libdnf5.rpm.PackageQuery(base)
-        qa.filter_available()
-        qa.filter_latest_evr(1)
-        for p in qa:
-            if p.get_arch() in SRC_ARCHES:
-                continue
+        for p in available_pkgs:
             kt = (p.get_name(), p.get_arch())
             if kt in seen:
                 continue
@@ -145,7 +166,8 @@ class DnfBackend(Backend):
         library, or wording buried in the description. All three are index
         lookups in libdnf5 and come back in well under a tenth of a second.
         """
-        if len(query) < 3 or self._base is None:
+        query = query.strip()
+        if len(query) < 2 or self._base is None:
             return []
         base = self._base
         # filter_provides and filter_file only accept a case sensitive GLOB.
@@ -153,14 +175,18 @@ class DnfBackend(Backend):
         # comparison type per filter below is deliberate, not incidental.
         cmp_glob = libdnf5.common.QueryCmp_GLOB
         cmp_iglob = libdnf5.common.QueryCmp_IGLOB
-        glob = f"*{query}*"
+        tokens = [t for t in query.split() if len(t) >= 2] or [query]
+        primary = tokens[0]
+        glob_primary = f"*{primary}*"
+        glob_full = f"*{query}*"
         found: dict[str, tuple[object, str]] = {}
 
-        def collect(build, reason: str) -> None:
+        def collect(build, reason: str, limit: int = 120) -> None:
             try:
                 q = libdnf5.rpm.PackageQuery(base)
                 build(q)
                 q.filter_latest_evr(1)
+                count = 0
                 for pkg in q:
                     arch = pkg.get_arch()
                     if arch in SRC_ARCHES:
@@ -174,16 +200,41 @@ class DnfBackend(Backend):
                         and arch in PRIMARY_ARCHES
                     ):
                         found[name] = (pkg, reason)
+                        count += 1
+                        if count >= limit:
+                            break
             except Exception:
                 pass
 
+        if len(tokens) == 1:
+            collect(
+                lambda q: q.filter_file([f"*/bin/{query}", f"*/sbin/{query}"], cmp_glob),
+                "ships this command",
+            )
+            if len(query) >= 3:
+                collect(
+                    lambda q: q.filter_file([f"*/bin/*{query}*", f"*/sbin/*{query}*"], cmp_glob),
+                    "ships a matching command",
+                    limit=60,
+                )
+            collect(lambda q: q.filter_provides([glob_primary], cmp_glob), "provides this", limit=80)
+
+        def filter_tokens(q, fn) -> None:
+            for tok in tokens:
+                fn(q, [f"*{tok}*"], cmp_iglob)
+
         collect(
-            lambda q: q.filter_file([f"*/bin/{query}", f"*/sbin/{query}"], cmp_glob),
-            "ships this command",
+            lambda q: filter_tokens(q, lambda qq, pats, cmp: qq.filter_summary(pats, cmp)),
+            "summary mentions this",
+            limit=100,
         )
-        collect(lambda q: q.filter_provides([glob], cmp_glob), "provides this")
-        collect(lambda q: q.filter_summary([glob], cmp_iglob), "summary mentions this")
-        collect(lambda q: q.filter_description([glob], cmp_iglob), "described as this")
+        collect(
+            lambda q: filter_tokens(q, lambda qq, pats, cmp: qq.filter_description(pats, cmp)),
+            "described as this",
+            limit=120,
+        )
+        if len(tokens) > 1:
+            collect(lambda q: q.filter_name([glob_full.replace(" ", "*")], cmp_iglob), "matches name", limit=60)
 
         out: list[Package] = []
         low = query.lower()
@@ -191,6 +242,7 @@ class DnfBackend(Backend):
             if low in name.lower():
                 continue  # the plain name filter already shows it
             arch = pkg.get_arch()
+            installed = pkg.is_installed()
             out.append(
                 Package(
                     key=f"{name}.{arch}",
@@ -199,9 +251,9 @@ class DnfBackend(Backend):
                     summary=pkg.get_summary() or "",
                     source=self.id,
                     origin=pkg.get_repo_id() or "unknown",
-                    state=State.INSTALLED if pkg.is_installed() else State.AVAILABLE,
+                    state=State.INSTALLED if installed else State.AVAILABLE,
                     arch=arch,
-                    size=pkg.get_download_size(),
+                    size=pkg.get_install_size() if installed else pkg.get_download_size(),
                     license=pkg.get_license() or "",
                     url=pkg.get_url() or "",
                     description=pkg.get_description() or "",

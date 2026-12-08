@@ -25,9 +25,10 @@ class SideloadMapDialog(QDialog):
         layout = QVBoxLayout(self)
 
         intro = QLabel(
-            "Brim could not work out a project page for these. Give it one and "
+            "Brim could not work out a project page for these external packages. Give it one and "
             "it will check them from then on.<br>"
-            "Use <code>github:owner/repo</code> or <code>gitlab:owner/repo</code>. "
+            "Use <code>github:owner/repo</code>, <code>gitlab:owner/repo</code>, "
+            "<code>codeberg:owner/repo</code>, or paste a project URL. "
             "Leave a row blank to keep ignoring it."
         )
         intro.setWordWrap(True)

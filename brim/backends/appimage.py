@@ -24,11 +24,13 @@ TIMEOUT = 20
 CACHE_TTL = 86400
 
 APPS_DIR = Path.home() / "Applications"
+LOCAL_BIN_DIR = Path.home() / ".local/bin"
 DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
 DESKTOP_DIR = DATA_HOME / "applications"
 STATE_DIR = DATA_HOME / "brim"
 MANIFEST = STATE_DIR / "appimages.json"
 CACHE = STATE_DIR / "appimage-feed.json"
+VERSION_RE = re.compile(r"(?:^|[_\-/v])(\d+\.\d+(?:\.\d+)*)", re.I)
 
 
 def _slug(name: str) -> str:
@@ -81,13 +83,20 @@ class AppImageBackend(Backend):
             return {}
 
     def load(self) -> list[Package]:
-        """Only installed AppImages up front. The catalog is search driven."""
+        """Load Brim-managed AppImages plus unmanaged .AppImage files in ~/Applications and ~/.local/bin."""
         man = self._manifest()
         out: list[Package] = []
+        tracked_paths: set[Path] = set()
         for key, rec in man.items():
             path = Path(rec.get("path", ""))
             if not path.exists():
                 continue
+            try:
+                resolved = path.resolve()
+                size = path.stat().st_size
+            except OSError:
+                continue
+            tracked_paths.add(resolved)
             out.append(
                 Package(
                     key=key,
@@ -98,11 +107,62 @@ class AppImageBackend(Backend):
                     source=self.id,
                     origin=rec.get("origin", "appimage"),
                     state=State.INSTALLED,
-                    size=path.stat().st_size,
+                    size=size,
                     url=rec.get("url", ""),
-                    extra={"path": str(path)},
+                    extra={"path": str(path), "sideloaded": True},
                 )
             )
+
+        # Detect unmanaged AppImages placed in ~/Applications or ~/.local/bin by hand.
+        for folder in (APPS_DIR, LOCAL_BIN_DIR):
+            if not folder.is_dir():
+                continue
+            try:
+                entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_file() or not entry.name.lower().endswith(".appimage"):
+                    continue
+                if entry.name.lower().startswith("brim-"):
+                    continue
+                try:
+                    resolved = entry.resolve()
+                    size = entry.stat().st_size
+                except OSError:
+                    continue
+                if resolved in tracked_paths or size <= 0:
+                    continue
+                tracked_paths.add(resolved)
+                stem = entry.stem
+                m = VERSION_RE.search(stem)
+                ver = m.group(1) if m else entry.name
+                pretty = re.split(
+                    r"[-_](?:v?\d|x86_64|amd64|arm64|aarch64|linux)",
+                    stem,
+                    maxsplit=1,
+                    flags=re.I,
+                )[0]
+                pretty = pretty.replace("_", " ").replace("-", " ").strip() or stem
+                key = f"unmanaged-{_slug(entry.stem)}"
+                out.append(
+                    Package(
+                        key=key,
+                        name=pretty,
+                        version=ver,
+                        installed_version=ver,
+                        summary=f"Standalone AppImage detected in {folder.name}/ ({entry.name})",
+                        source=self.id,
+                        origin="unmanaged AppImage",
+                        state=State.INSTALLED,
+                        size=size,
+                        extra={
+                            "path": str(resolved),
+                            "sideloaded": True,
+                            "unmanaged_appimage": True,
+                        },
+                    )
+                )
         return out
 
     def search_remote(self, query: str) -> list[Package]:
@@ -185,13 +245,18 @@ class AppImageBackend(Backend):
                 "Open its page and grab the AppImage by hand."
             )
         # Monorepos often ship the AppImage a few releases back, so walk the
-        # recent list instead of trusting /releases/latest alone.
+        # recent list instead of trusting /releases/latest alone. Fall back to
+        # the zero-rate-limit web release resolver when GitHub API is throttled.
         api = f"https://api.github.com/repos/{gh}/releases?per_page=15"
-        req = urllib.request.Request(api, headers=UA)
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            releases = json.load(r)
-        if isinstance(releases, dict):
-            releases = [releases]
+        releases = []
+        try:
+            req = urllib.request.Request(api, headers=UA)
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                releases = json.load(r)
+            if isinstance(releases, dict):
+                releases = [releases]
+        except Exception:
+            releases = []
 
         machine = platform.machine().lower()
         if machine in ("aarch64", "arm64"):
@@ -220,8 +285,16 @@ class AppImageBackend(Backend):
             best = assets[0]
             return best["browser_download_url"], best["name"]
 
+        # Zero-rate-limit fallback via github.com/owner/repo/releases/latest
+        from ..core.sideload import _assets_github_web, pick_asset
+
+        _tag, web_assets, _url = _assets_github_web(gh)
+        name, url = pick_asset(web_assets, "appimage", machine)
+        if url:
+            return url, name
+
         raise RuntimeError(
-            f"No {machine} AppImage found in the last {len(releases)} releases of {gh}"
+            f"No {machine} AppImage found in recent releases of {gh}"
         )
 
     def record_install(self, pkg: Package, path: Path, version: str) -> None:

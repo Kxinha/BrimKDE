@@ -46,11 +46,13 @@ def build_html(backends) -> str:
     dnf = _source_color("dnf")
     apt = _source_color("apt")
     pacman = _source_color("pacman")
+    fedora_extra = _source_color("fedora_extra")
     flatpak = _source_color("flatpak")
     copr = _source_color("copr")
     aur = _source_color("aur")
     ppa = _source_color("ppa")
     extrepo = _source_color("extrepo")
+    upstream = _source_color("upstream")
     appimage = _source_color("appimage")
 
     native = ""
@@ -58,13 +60,20 @@ def build_html(backends) -> str:
         native = f"""
 <h3 style="color:{dnf};">DNF5 (Official &amp; configured repositories)</h3>
 <p>Every repository already enabled on your system: Fedora itself, RPM Fusion,
-any COPR you have turned on, and vendor repos such as Google Chrome. This is
-the safest source. Packages here integrate cleanly with the rest of the system.</p>
+Terra, any COPR you have turned on, and vendor repos such as Google Chrome.
+Deep search also finds packages by shipped commands, provided libraries and descriptions.</p>
+
+<h3 style="color:{fedora_extra};">Fusion &amp; Terra <span class="warn">extra Fedora repositories</span></h3>
+<p>Stock Fedora ships without <b>RPM Fusion</b> (Steam, VLC, ffmpeg codecs, unrar, NVIDIA
+drivers) or <b>Terra by Fyra Labs</b> (Zed, Ghostty, Vesktop, CoolerControl, Starship and
+hundreds of modern native RPMs). Brim searches both catalogs before you enable them, and
+enables the chosen repository automatically when you install a package from it.</p>
 
 <h3 style="color:{copr};">COPR <span class="warn">community builds</span></h3>
 <p>COPR is Fedora's community build service. Anyone with a Fedora account can
-publish a repository there. Brim searches <b>all of COPR</b>, not just what you
-have enabled, and enables the chosen project automatically when you install.</p>
+publish a repository there. Brim searches <b>all of COPR</b> (prioritising projects that
+build for your Fedora release, or direct <code>owner/project</code> lookups), and enables
+the chosen project automatically when you install.</p>
 
 <table>
   <tr>
@@ -194,23 +203,31 @@ so you can inspect what will be built. Installs use <code>paru</code> or
 
 <h2>How Brim works (no mysteries)</h2>
 <ul>
-  <li><b>One search box:</b> searches your distro's official repos, community source, Flatpak and AppImageHub at once.</li>
+  <li><b>One search box + Options:</b> searches official repos, extra &amp; community sources, live Flathub, direct Upstream releases (<code>owner/repo</code>) and AppImageHub at once. Use the <b>Options</b> button to toggle descriptions, deep binary/library search, exact match, or hide <code>-devel</code>/<code>i686</code> noise.</li>
+  <li><b>External &amp; sideloaded apps:</b> open the <b>External</b> filter to see apps installed outside distro repos (<code>.rpm</code>, <code>.deb</code>, local <code>.pkg</code>, unmanaged AppImages) plus downloaded installers waiting in <code>~/Downloads</code>. Brim checks upstream releases (GitHub, GitLab, Codeberg, AUR) and verifies updates before installing.</li>
+  <li><b>Resizable &amp; sortable columns:</b> drag any column divider freely and click any column header to sort — clicking <b>Size</b> puts the largest packages first.</li>
   <li><b>No black box:</b> before anything touches your system, Brim shows the dependencies and the <b>exact command</b> that will run.</li>
   <li><b>Inspect installed files:</b> select any installed package (or right-click a row) and open <b>Files</b> to see every binary and path on disk.</li>
-  <li><b>Local package files:</b> use <b>Install file…</b> in the toolbar to install a downloaded <code>.rpm</code>, <code>.deb</code>, <code>.pkg.tar.zst</code> or <code>.AppImage</code>.</li>
+  <li><b>Local package files:</b> use <b>Install file…</b> in the toolbar (or the <b>External</b> tab) to install a downloaded <code>.rpm</code>, <code>.deb</code>, <code>.pkg.tar.zst</code> or <code>.AppImage</code>.</li>
 </ul>
 
 <h2>Software sources</h2>
 {native}
-<h3 style="color:{flatpak};">Flatpak</h3>
-<p>Sandboxed applications from Flathub and any other remote you add. Good for
-desktop apps that want to be newer than your distribution ships, and for anything you
-would rather keep isolated from the rest of the system.</p>
+<h3 style="color:{flatpak};">Flatpak &amp; live Flathub search</h3>
+<p>Sandboxed applications from Flathub and any other remote you add. Brim searches
+Flathub directly via its live API even if Flathub is not configured yet, and adds the
+Flathub remote automatically when you install a Flathub app.</p>
+
+<h3 style="color:{upstream};">Upstream <span class="warn">direct releases</span></h3>
+<p>Official <code>.rpm</code>, <code>.deb</code>, <code>.pkg.tar.zst</code> and
+<code>.AppImage</code> builds published directly by projects on GitHub, GitLab or Codeberg
+(including typing <code>owner/repo</code> straight into Browse). Brim verifies native
+packages before installing and tracks future releases automatically.</p>
 
 <h3 style="color:{appimage};">AppImage</h3>
-<p>Single-file applications from the community AppImageHub catalog. Nothing is
-installed system-wide: Brim downloads the file to <code>~/Applications</code>,
-marks it executable and writes a launcher entry.</p>
+<p>Single-file applications from the community AppImageHub catalog, plus automatic
+detection of unmanaged <code>.AppImage</code> files in <code>~/Applications</code> and
+<code>~/.local/bin</code>.</p>
 
 <h2>Keyboard</h2>
 <table>

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from .backends.appimage import AppImageBackend
 from .backends.flatpak import FlatpakBackend
+from .backends.upstream import UpstreamBackend
 from .core.catalog import Catalog
 from .core.config import Config
 from .core.platform import distro_info
@@ -33,8 +34,9 @@ def build_catalog() -> Catalog:
             print("brim: DNF support needs python3-libdnf5", file=sys.stderr)
         else:
             from .backends.copr import CoprBackend
+            from .backends.fedora_extra import FedoraExtraBackend
 
-            backends.extend([DnfBackend(), CoprBackend()])
+            backends.extend([DnfBackend(), FedoraExtraBackend(), CoprBackend()])
     elif family == "apt":
         from .backends.apt import AptBackend
 
@@ -53,7 +55,7 @@ def build_catalog() -> Catalog:
 
         backends.extend([PacmanBackend(), AurBackend()])
 
-    return Catalog([*backends, FlatpakBackend(), AppImageBackend()])
+    return Catalog([*backends, FlatpakBackend(), UpstreamBackend(), AppImageBackend()])
 
 
 def main(argv: list[str] | None = None) -> int:
